@@ -12,8 +12,8 @@ KLIPPERSCREEN_NICENESS=2
 runloop() {
     export DISPLAY=:0
     export HOME=/root
-    export LANG=en_US.UTF8
-    export LC_ALL=en_US.UTF8
+    export LANG=C.UTF-8
+    export LC_ALL=C.UTF-8
 
     # stop klipper screen when run loop is stopped
     trap 'kill 0' EXIT INT TERM
@@ -21,13 +21,15 @@ runloop() {
     while true;
     do
         xzcat /usr/share/klipper_mod/fb/klipperscreen_starting.img.xz > /dev/fb0
-        $PYTHON $KLIPPERSCREEN &
-        wait
-        if [ "$?" -ne 0 ]; then
+        "$PYTHON" "$KLIPPERSCREEN" &
+        screen_pid=$!
+        if ! wait "$screen_pid"; then
             echo "Klipperscreen exited with an error, please check the logs"
-            cp "$KLIPPERSCREEN_LOG" "$KLIPPERSCREEN_LOG.err"
-            sleep 5
+            [ ! -f "$KLIPPERSCREEN_LOG" ] ||
+                cp "$KLIPPERSCREEN_LOG" "$KLIPPERSCREEN_LOG.err"
         fi
+        # A screen process can also exit cleanly before startup finishes.
+        sleep 5
     done
 }
 
