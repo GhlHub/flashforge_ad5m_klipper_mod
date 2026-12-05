@@ -11,8 +11,8 @@ Klipper Mod for the AD5M is designed to be fully removable and not break any fun
 The mod uses the same installation mechanism as the stock software:
 1) Download the latest `Adventurer5M-KlipperMod*.tgz` update file from the [Release](https://github.com/xblax/flashforge_ad5m_klipper_mod/releases) page onto a USB flash drive.
 2) Plug in the drive before starting the printer
-3) During installation, the MCU firmware is updated to match the Klipper version used by the mod 
-4) Successful installation will be indicated on the display when finished
+3) The display indicates when the system files have been installed
+4) Remove the installer USB drive and restart the printer. On the first Klipper Mod boot, wait for both MCU updates to finish before printing.
 
 The mod installer currently requires that printers were updated to at least version 2.4.5 of the stock Flashforge firmware. Please check the release page for versions that are known to work.
 
@@ -54,6 +54,8 @@ To remove all persistent files, [Uninstall](UNINSTALL.md) the mod before re-inst
 
 > [!WARNING]
 > If you have important files like custom printer configs make sure to create a backup before updating. You can use the custom file installation mechanism to re-install them from the USB drive.
+
+The installer requires 512 MiB of free space with the previous system still in place. It will stage and check the new files before switching systems. The previous system is retained as `/data/.klipper_mod/chroot.previous`. The old root filesystem alone does not restore a matching MCU firmware or the shared data. Keep a separate backup and a known working recovery package. After verifying the upgrade and saving the rollback copy elsewhere, remove that copy from the printer before attempting another update.
 
 ## Dual Boot
 

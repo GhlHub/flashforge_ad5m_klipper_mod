@@ -4,10 +4,10 @@ remove_action () {
 #
 # Unmount the device.  The user should really unmount it before
 # disconnecting
-   umount ${2}
+   umount "$2" || return 1
 #
 # Delete the directory in ${mountdir}
-   rm -rf ${2}
+   rmdir "$2"
 }
 # At bootup, "mdev -s" is called.  It does not pass any environmental
 # variables other than MDEV.  If no ACTION variable is passed, exit
@@ -20,7 +20,10 @@ remove_action () {
 #2>> /dev/shm/mdev_err.txt
 
 mountdir="/media"
-if [ ! -b ${MDEV} ] ; 
+if [ -z "$MDEV" ]; then
+    exit 0
+fi
+if [ ! -b "/dev/$MDEV" ] ;
 then 
     if [ ! -d "${mountdir}/${MDEV}"];
     then
@@ -59,7 +62,7 @@ if [ "X${ACTION}" == "Xadd" ] ; then
 #
 # If it's "disk", check for string "FAT" in first 512 bytes of device.
 # Flag as a partition if the string is found.
-      if dd if=${MDEV} bs=512 count=1 2>/dev/null | grep "FAT" 1>/dev/null ; then
+      if dd if="/dev/$MDEV" bs=512 count=1 2>/dev/null | grep "FAT" 1>/dev/null ; then
          partition=1
       fi
    fi
@@ -88,7 +91,7 @@ if [ "X${ACTION}" == "Xremove" ] ; then
    do
       if [ -d ${mountdir}/${dir} ]; then
          if ! grep " ${mountdir}/${dir} " /proc/mounts ; then
-            rm -rf ${mountdir}/${dir}
+            rmdir "${mountdir}/${dir}" 2>/dev/null || true
          fi
       fi
    done
@@ -102,10 +105,10 @@ if [ ${partition} -ne 1 ] ; then exit 0 ; fi
 if [ "X${ACTION}" == "Xadd" ] ; then
 #
 # Create the directory in ${mountdir}
-   mkdir -p ${mountdir}/${MDEV}
+   mkdir -p "${mountdir}/${MDEV}"
 #
 # Mount the directory in ${mountdir}
-   mount -t vfat -o ro,codepage=437,iocharset=utf8,noatime /dev/${MDEV} ${mountdir}/${MDEV}
+   mount -t vfat -o ro,codepage=437,iocharset=utf8,noatime "/dev/$MDEV" "${mountdir}/${MDEV}" || exit 1
    rm -f /root/printer_data/gcodes/usb
    ln -s /media/${MDEV} /root/printer_data/gcodes/usb
 #
@@ -114,7 +117,8 @@ elif [ "X${ACTION}" == "Xremove" ] ; then
 #
 # Get info from /proc/mounts, and call remove_action to unmount the
 # device and remove the associated directory
-   rm -f /root/printer_data/gcodes/usb
-   procmounts=$(grep "^/dev/${MDEV} ${mountdir}/" /proc/mounts)
-   remove_action ${procmounts}
+   if [ "$(readlink /root/printer_data/gcodes/usb)" = "${mountdir}/${MDEV}" ]; then
+       rm -f /root/printer_data/gcodes/usb
+   fi
+   remove_action "/dev/$MDEV" "${mountdir}/${MDEV}"
 fi

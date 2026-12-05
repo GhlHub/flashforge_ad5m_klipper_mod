@@ -5,10 +5,13 @@
 
 start() {
     # boot eboard mcu
-    /usr/libexec/boot_eboard_mcu &
+    timeout 12 /usr/libexec/boot_eboard_mcu &
+    eboard_pid=$!
     # reset mainboard mcu
-    /mnt/orig_root/lib/ld-linux.so.3 --library-path /mnt/orig_root/lib:/mnt/orig_root/usr/lib /mnt/orig_root/opt/PROGRAM/control/2.2.3/NationsCommand -c --pn /dev/ttyS5 -r &
-    wait
+    timeout 12 /mnt/orig_root/lib/ld-linux.so.3 --library-path /mnt/orig_root/lib:/mnt/orig_root/usr/lib /mnt/orig_root/opt/PROGRAM/control/2.2.3/NationsCommand -c --pn /dev/ttyS5 -r &
+    main_pid=$!
+    wait "$eboard_pid" || echo "Toolhead MCU boot did not acknowledge."
+    wait "$main_pid" || echo "Mainboard MCU reset did not complete."
 }
 
 case "$1" in

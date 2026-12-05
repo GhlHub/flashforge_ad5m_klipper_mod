@@ -1,84 +1,62 @@
 # Hash checking of gcode files
 #
 # See https://github.com/Klipper3d/klipper/commit/ba2b3909cdc51e4d00521510788a3bf95de273a7
-#
 # Copyright (C) 2025  minicx <minicx@disroot.org>
-#
 # This file may be distributed under the terms of the GNU GPLv3 license.
-import os
 import hashlib
-import logging
+import re
+
 
 class Md5Check:
+    MAX_HEADER_BYTES = 512
+    CHUNK_BYTES = 64 * 1024
+    WORK_SLICE = 0.010
+
     def __init__(self, config):
-        self.name = config.get_name().split()[-1]
         self.printer = config.get_printer()
-        self.logger = logging.getLogger('klippy')
         self.gcode = self.printer.lookup_object("gcode")
-        try:
-            self.vc = self.printer.lookup_object("virtual_sdcard")
-        except Exception:
-            self.printer.register_event_handler("virtual_sdcard:load_file", lambda _: self._respond_warn("MD5 check disabled!") )
-            self.logger.error("md5_check: virtual_sdcard not found; MD5 check disabled.")
-            return
-        self.md5_prefix = config.get('md5_prefix', " MD5:")
-        self.checked = False
-        
-        self.printer.register_event_handler("virtual_sdcard:reset_file", self.on_file_reset)
+        self.reactor = self.printer.get_reactor()
+        self.prefix = (";" + config.get("md5_prefix", " MD5:")).encode()
+        if len(self.prefix) + 34 > self.MAX_HEADER_BYTES:
+            raise config.error("md5_checker: md5_prefix is too long")
+        self.printer.register_event_handler("klippy:connect", self.on_connect)
+
+    def on_connect(self):
+        self.vc = self.printer.lookup_object("virtual_sdcard", None)
+        if self.vc is None:
+            raise self.printer.config_error("md5_checker requires virtual_sdcard")
         self.printer.register_event_handler("virtual_sdcard:load_file", self.on_load_file)
 
-    def on_file_reset(self):
-        self.checked = False
-
     def on_load_file(self):
-        if not self.vc or self.checked:
-            return
         try:
-            path = self.vc.file_path()
-        except Exception as e:
-            self.logger.error(f"md5_check: error obtaining file_path(): {e}")
-            self.checked = True
-            return
-        if not path or not os.path.isfile(path):
-            self.checked = True
-            return
-        self.checked = True
-        try:
-            with open(path, "rb") as f:
-                first_line = f.readline()
-                try:
-                    first_line_str = first_line.decode("utf-8", errors="ignore").strip()
-                except Exception:
-                    first_line_str = ""
-                prefix = f";{self.md5_prefix}"
-                if not first_line_str.startswith(prefix):
-                    self._respond_warn("MD5 comment not found at file start; skipping MD5 check.")
+            with open(self.vc.file_path(), "rb") as gcode_file:
+                header = gcode_file.readline(self.MAX_HEADER_BYTES)
+                if not header.startswith(self.prefix):
+                    self.gcode.respond_info("md5_check: No MD5 header, skipping check.")
                     return
-                expected_hash = first_line_str[len(prefix):].strip()
-                md5 = hashlib.md5()
+                expected = header[len(self.prefix):].strip()
+                if not header.endswith(b"\n") or not re.fullmatch(b"[0-9a-fA-F]{32}", expected):
+                    raise ValueError("Invalid MD5 header")
+
+                digest = hashlib.md5()
+                deadline = self.reactor.monotonic() + self.WORK_SLICE
                 while True:
-                    chunk = f.read(8192)
+                    chunk = gcode_file.read(self.CHUNK_BYTES)
                     if not chunk:
                         break
-                    md5.update(chunk)
-                actual_hash = md5.hexdigest()
-                if actual_hash.lower() != expected_hash.lower():
-                    self._respond_error(f"MD5 mismatch: expected {expected_hash}, but computed {actual_hash}. Canceling print.")
-                    self.vc.do_cancel()
-                else:
-                    self._respond_info(f"MD5 match: {actual_hash}. Ready to print.")
-        except Exception as e:
-            self.logger.error(f"md5_check: error during MD5 verification: {e}")
-            self._respond_error(f"Error during MD5 verification: {e}")
+                    digest.update(chunk)
+                    now = self.reactor.monotonic()
+                    if now >= deadline:
+                        self.reactor.pause(now)
+                        deadline = self.reactor.monotonic() + self.WORK_SLICE
+                actual = digest.hexdigest()
+                if actual.encode() != expected.lower():
+                    raise ValueError("MD5 mismatch (computed %s)" % actual)
+        except (OSError, ValueError) as exc:
+            self.vc.do_cancel()
+            raise self.gcode.error("md5_check: %s" % exc) from exc
+        self.gcode.respond_info("md5_check: MD5 match: %s" % actual)
 
-    def _respond_info(self, text):
-        self.gcode.respond_info(f"md5_check: {text}")
-
-    def _respond_error(self, text):
-        self.gcode._respond_error(text)
-
-    def _respond_warn(self, text):
-        self.gcode.respond_info(f"md5_check WARNING: {text}")
 
 def load_config(config):
     return Md5Check(config)

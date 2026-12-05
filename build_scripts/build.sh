@@ -1,11 +1,11 @@
-# !/bin/bash
+#!/bin/bash
 # Build Wrapper Script for AD5M Klipper Mod
-set -e
+set -eo pipefail
 
 SCRIPT_DIR=$( cd -- "$( dirname -- "${BASH_SOURCE[0]}" )" &> /dev/null && pwd )
 source $SCRIPT_DIR/env.sh
 
-MULTICORE=-j$(nproc)
+MULTICORE=-j${AD5M_BUILD_JOBS:-$(nproc)}
 #####################################################
 ###### Buildroot Common Build Helper Functions ######
 #####################################################
@@ -177,7 +177,9 @@ prepare_variant() {
 
 build_variant() {
 	variant_env $1
-	buildroot_build_if_needed "$br_builddir" "make" "$br_image"
+	# Let Buildroot refresh overlays and post-build files even if .config
+	# is unchanged since the last successful build.
+	buildroot_build_always "$br_builddir" "make"
 }
 
 rebuild_variant() {
@@ -193,7 +195,8 @@ clean_variant() {
 package_variant() {
 	variant_env $1
 	rm -f "$br_chroot"
-	xz -cT`nproc` "$br_image" > "$br_chroot"
+	# Limit the decoder dictionary to 1 MiB on the printer's 128 MiB system.
+	xz -c -T"${AD5M_BUILD_JOBS:-$(nproc)}" -6 --lzma2=dict=1MiB "$br_image" > "$br_chroot"
 
 	# add plugins suffix to package name if plugins are used
 	plugin_suffix=""
@@ -217,6 +220,7 @@ package_uninstall()
 {
 	package_name="Adventurer5M-KlipperMod-uninstall.tgz"
 	package_name_pro="Adventurer5MPro-KlipperMod-uninstall.tgz"
+	mkdir -p "$BUILD_PACKAGE"
 	tar -cf "$BUILD_PACKAGE/$package_name" -C "$GIT_ROOT/device_files/uninstall" . -C "$GIT_ROOT/build_overlays/common/usr/libexec" ./mcu_update.sh
 	cp "$BUILD_PACKAGE/$package_name" "$BUILD_PACKAGE/$package_name_pro"
 	log_info "uninstall: created $package_name"
@@ -233,7 +237,7 @@ checksums()
 }
 
 cd $GIT_ROOT
-GIT_VERSION=$(git describe)
+GIT_VERSION=$(git describe --tags --always --abbrev=7)
 
 # run command
 $@

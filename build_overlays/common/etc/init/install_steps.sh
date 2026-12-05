@@ -1,7 +1,7 @@
 #!/bin/sh
 # This script is called once during install after initial
 # setup of the chroot (executed within the chroot)
-set -x
+set -ex
 
 # prepare swap
 fallocate -l 128M /mnt/swap
@@ -18,9 +18,12 @@ mkdir -p $static_dir
 setup_static_data()
 {
   # initial static data is initialized from the chroot
-  if [ ! -e "$static_dir/$1" ]; then
-    mkdir -p "$static_dir/"$(dirname "$1")
-    mv "$1" "$static_dir/$1"
+  if [ ! -e "$static_dir$1" ] && [ ! -L "$static_dir$1" ]; then
+    if [ ! -e "$1" ] && [ ! -L "$1" ]; then
+      return 0
+    fi
+    mkdir -p "$static_dir$(dirname "$1")"
+    mv "$1" "$static_dir$1"
   fi
 
   # symlink the target to the static data dir
@@ -57,25 +60,8 @@ setup_static_data /root/printer_data/gcodes
 # install usb flash drive is mounted to /media if available
 if [ -d /media/klipper_mod/ ]; then
     # copy everything into the chroot
-    rsync -rltvK /media/klipper_mod/* /
-fi
-umount /media
-
-##############################
-# update klipper firmware
-##############################
-if /etc/init.d/S54mcu_update start; then
-  sleep 3
-else
-  # display mcu update failure screen for longer time
-  # update must be restarted in this case
-  sleep 300
-  exit 1
+    rsync -rltvK /media/klipper_mod/ /
 fi
 
-##############################
-# install done
-##############################
-
-audio midi -m /usr/share/midis/getitem.mid &
+# MCU firmware is updated during the first boot of the installed rootfs.
 exit 0

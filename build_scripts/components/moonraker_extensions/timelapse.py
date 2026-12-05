@@ -477,6 +477,7 @@ class Timelapse:
 
         shell_cmd: SCMDComp = self.server.lookup_component('shell_command')
         scmd = shell_cmd.build_shell_command(cmd, None)
+        cmdstatus = False
         try:
             cmdstatus = await scmd.run(timeout=2., verbose=False)
         except Exception:
@@ -683,9 +684,10 @@ class Timelapse:
             # build shell command
             cmd = self.ffmpeg_binary_path \
                 + " -r " + str(fps) \
+                + " -threads 1 -filter_threads 1" \
                 + " -i '" + inputfiles + "'" \
                 + filterParam \
-                + " -threads 2 -g 5" \
+                + " -threads 1 -g 5" \
                 + " -crf " + str(self.config['constant_rate_factor']) \
                 + " -vcodec libx264" \
                 + " -pix_fmt " + self.config['pixelformat'] \
@@ -709,6 +711,7 @@ class Timelapse:
             shell_cmd: SCMDComp = self.server.lookup_component('shell_command')
             self.notify_event(result)
             scmd = shell_cmd.build_shell_command(cmd, self.ffmpeg_cb)
+            cmdstatus = False
             try:
                 cmdstatus = await scmd.run(verbose=True,
                                            log_complete=False,

@@ -73,10 +73,15 @@ PRETTY_NAME="Klipper Mod $KLIPPER_MOD_VERSION"
 EOF
 
 log_info "Installing custom Klipper Python extensions into /opt/klipper/klippy/extras/."
-cp "$GIT_ROOT/build_scripts/components/klipper_extensions/"*.py "$TARGET_ROOT/opt/klipper/klippy/extras/" || true
+cp "$GIT_ROOT/build_scripts/components/klipper_extensions/"*.py "$TARGET_ROOT/opt/klipper/klippy/extras/"
+
+log_info "Building the toolhead boot helper from source."
+arm-buildroot-linux-gnueabihf-gcc -Wall -Wextra -O2 -s \
+    "$GIT_ROOT/device_tools/mcu/boot_eboard_mcu.c" \
+    -o "$TARGET_ROOT/usr/libexec/boot_eboard_mcu"
 
 log_info "Installing custom Moonraker Python extensions into /opt/moonraker/moonraker/components/."
-cp "$GIT_ROOT/build_scripts/components/moonraker_extensions/"*.py "$TARGET_ROOT/opt/moonraker/moonraker/components/" || true
+cp "$GIT_ROOT/build_scripts/components/moonraker_extensions/"*.py "$TARGET_ROOT/opt/moonraker/moonraker/components/"
 
 log_info "Setting Moonraker API communication port to 7125 within Mainsail's configuration (/opt/mainsail/config.json). This ensures Mainsail can properly connect to Moonraker."
 sed -i 's\"port": null\"port": 7125\g' "$TARGET_ROOT/opt/mainsail/config.json"

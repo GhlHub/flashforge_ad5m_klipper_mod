@@ -70,7 +70,12 @@ int main()
     uint8_t go_cmd = 'A';
     for( int i = 0; i < 15; i++ )
     {
-        write( fd, &go_cmd, 1 );
+        if( write( fd, &go_cmd, 1 ) != 1 )
+        {
+            perror("Sending MCU start command");
+            close(fd);
+            return 1;
+        }
         printf("Send: %02X\n", go_cmd);
         int len  = read(  fd, &buf, 32 );
         if( len <= 0 )
@@ -81,10 +86,12 @@ int main()
         if( buf[0] == '\x06' )
         {
             printf("Application is starting.\n");
-            break;
+            close(fd);
+            return 0;
         }
     }
 
     close(fd);
-    return 0;
+    fprintf(stderr, "Toolhead bootloader did not acknowledge.\n");
+    return 1;
 }

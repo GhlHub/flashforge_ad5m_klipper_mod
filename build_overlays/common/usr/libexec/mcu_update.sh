@@ -27,7 +27,7 @@ STOCK_EBOARD_MCU_FW="$STOCK_ROOT/opt/PROGRAM/control/2.2.3/Eboard-20231012.hex"
 
 # note: mcu version file ist kept across klipper mod installs
 CURRENT_MCU_VERSION=$(cat "$CURRENT_MCU_VERSION_FILE" 2> /dev/null | tr -d '\n')
-MOD_KLIPPER_VERSION=$(tr -d '\n' < $MOD_ROOT/opt/klipper/klippy/.version)
+MOD_KLIPPER_VERSION=$(cat "${MOD_ROOT}/opt/klipper/klippy/.version" 2>/dev/null)
 KLIPPER_PID_FILE="/run/klipper.pid"
 
 update_mainboard_mcu()
@@ -38,8 +38,8 @@ update_mainboard_mcu()
 update_eboard_mcu()
 {
   # make sure mcu is in bootloader mode
-  stty 230400 < /dev/ttyS1
-  echo $'~ \x1c Request Serial Bootloader!! ~' >> /dev/ttyS1
+  stty 230400 < /dev/ttyS1 || return 1
+  printf '~ \034 Request Serial Bootloader!! ~\n' >> /dev/ttyS1 || return 1
   sleep 1
   # update
   $STOCK_EXEC $STOCK_ROOT/opt/PROGRAM/control/2.2.3/IAPCommand "$1" /dev/ttyS1
@@ -55,43 +55,55 @@ check_klipper_shutdown()
 
 store_mcu_version()
 {
-  echo "$1" > "$CURRENT_MCU_VERSION_FILE"
+  version_tmp=$(mktemp "$CURRENT_MCU_VERSION_FILE.XXXXXX") || return 1
+  if ! printf '%s\n' "$1" > "$version_tmp" ||
+     ! mv -f "$version_tmp" "$CURRENT_MCU_VERSION_FILE"; then
+    rm -f "$version_tmp"
+    return 1
+  fi
   sync
+}
+
+flash_mcus()
+{
+  check_klipper_shutdown
+  if [ -z "$3" ] || [ ! -s "$1" ] || [ ! -s "$2" ]; then
+    echo "Missing MCU firmware or target version."
+    return 1
+  fi
+  # Persist an incomplete state before either board can change firmware.
+  mkdir -p "$(dirname "$CURRENT_MCU_VERSION_FILE")" || return 1
+  store_mcu_version unknown || return 1
+
+  update_mainboard_mcu "$1" &
+  main_pid=$!
+  update_eboard_mcu "$2" &
+  eboard_pid=$!
+  flash_failed=0
+  wait "$main_pid" || flash_failed=1
+  wait "$eboard_pid" || flash_failed=1
+  if [ "$flash_failed" -ne 0 ]; then
+    echo "MCU update failed, try again after poweroff."
+    return 1
+  fi
+  store_mcu_version "$3" || return 1
+  echo "MCU update success: new version $3"
 }
 
 update()
 {
-  check_klipper_shutdown
-  update_mainboard_mcu "$MOD_MAINBOARD_MCU_FW" &
-  update_eboard_mcu "$MOD_EBOARD_MCU_FW" &
-  if wait; then
-    store_mcu_version "$MOD_KLIPPER_VERSION"
-    echo "MCU update success: new version $MOD_KLIPPER_VERSION"
-  else
-    store_mcu_version "unknown"
-    echo "MCU update failed, try again after poweroff"
-    exit 1
-  fi
+  flash_mcus "$MOD_MAINBOARD_MCU_FW" "$MOD_EBOARD_MCU_FW" "$MOD_KLIPPER_VERSION"
 }
 
 update_stock()
 {
-  check_klipper_shutdown
-  update_mainboard_mcu "$STOCK_MAINBOARD_MCU_FW" &
-  update_eboard_mcu "$STOCK_EBOARD_MCU_FW" &
-  if wait; then
-    store_mcu_version "stock"
-    echo "MCU update success, installed stock firmware."
-  else
-    store_mcu_version "unknown"
-    echo "MCU update failed, try again after poweroff."
-    exit 1
-  fi
+  flash_mcus "$STOCK_MAINBOARD_MCU_FW" "$STOCK_EBOARD_MCU_FW" stock
 }
 
 check_update()
 {
-  if [ "$CURRENT_MCU_VERSION" = "$MOD_KLIPPER_VERSION" ]; then
+  if [ -n "$MOD_KLIPPER_VERSION" ] &&
+     [ "$CURRENT_MCU_VERSION" = "$MOD_KLIPPER_VERSION" ]; then
     echo "MCUs are up to date: version $CURRENT_MCU_VERSION"
     return 0
   else
@@ -102,7 +114,7 @@ check_update()
 
 check_stock()
 {
-  if [ "$CURRENT_MCU_VERSION" == "stock" ]; then
+  if [ "$CURRENT_MCU_VERSION" = "stock" ]; then
     echo "MCUs have stock firmware."
     return 0
   else

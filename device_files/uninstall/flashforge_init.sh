@@ -22,14 +22,14 @@ do_setup()
     MOD_INIT_LOG_PREFIX="/root/mod_init"
     MOD_DIR="/data/.klipper_mod"
 
-    # remove everything
-    rm -f "$MOD_INIT_FILE"
-    rm -f "$MOD_INIT_LOG_PREFIX"*
-    rm -rf "$MOD_DIR"
-
     # unconditionally restore stock MCU version
     xzcat $WORK_DIR/img/mcu_update_stock.img.xz > /dev/fb0
     /bin/sh $WORK_DIR/mcu_update.sh update_stock
+
+    # Keep the installed system and its recovery tools if flashing fails.
+    rm -f "$MOD_INIT_FILE" /etc/init.d/S90klipper_mod
+    rm -f "$MOD_INIT_LOG_PREFIX"*
+    rm -rf "$MOD_DIR"
 
     # update end image
     xzcat $WORK_DIR/img/uninstall_ok.img.xz > /dev/fb0

@@ -182,7 +182,7 @@ prepare_chroot() {
 teardown_chroot() {
     umount -f $chroot_dir/mnt/data || true
     umount -f $chroot_dir/mnt/orig_root || true
-    for dir in /dev /dev/pts /proc /sys /run /tmp; do umount -f $chroot_dir$dir || true; done
+    for dir in /dev/pts /dev /proc /sys /run /tmp; do umount -f "$chroot_dir$dir" || true; done
 }
 
 start_klipper_mod() {
@@ -212,11 +212,18 @@ stop() {
 
 setup() {
     # called once from install script
+    chroot_dir="$1"
+    trap 'umount "$chroot_dir/media" 2>/dev/null || true; teardown_chroot' EXIT
     prepare_chroot
     # flashforge installer mounts flash drive directly to /mnt
     # mount bind it inside the chroot for user provided overlay
-    mount -o bind /mnt $chroot_dir/media
-    chroot $chroot_dir /etc/init/install_steps.sh
+    mount -o bind /mnt "$chroot_dir/media"
+    chroot "$chroot_dir" /etc/init/install_steps.sh
+    umount "$chroot_dir/media"
+    for dir in /mnt/data /mnt/orig_root /dev/pts /dev /proc /sys /run /tmp; do
+        umount "$chroot_dir$dir"
+    done
+    trap - EXIT
 }
 
 case "$1" in
@@ -228,7 +235,8 @@ case "$1" in
         ;;
     # this is used by installer
     setup)
-        setup
+        test -n "$2"
+        setup "$2"
         ;;
     # expose some functions for testing
     prepare_chroot)

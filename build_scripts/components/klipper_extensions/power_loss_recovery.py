@@ -132,6 +132,7 @@ class PowerLossRecovery:
 		self.heater_bed = None
 		self.last_layer = 0
 		self.is_active = False
+		self.background_timer = None
 		self.last_save_time = 0
 		# After other self.* initializations:
 		self._last_layer_change_time = 0
@@ -1590,9 +1591,7 @@ class PowerLossRecovery:
 			
 			if len(self.state_history) > optimal_delay:
 				
-				# Convert deque to list for easier indexing from end
-				history_list = list(self.state_history)
-				state_to_save = history_list[-(self.save_delay + 1)]
+				state_to_save = self.state_history[-(optimal_delay + 1)].copy()
 				
 				# Add buffer status to saved state
 				buffer_status = self._get_move_buffer_status()
@@ -1688,7 +1687,7 @@ class PowerLossRecovery:
 				
 				# Implement exponential backoff for failures
 				if consecutive_failures > 0:
-					backoff = min(30, 2 ** consecutive_failures)
+					backoff = min(30, 2 ** min(consecutive_failures, 5))
 					if eventtime - last_save_attempt < backoff:
 						should_save = False
 				
@@ -1734,8 +1733,8 @@ class PowerLossRecovery:
 			self._save_current_state()
 			
 			# Trigger the next background task immediately if active
-			if self.is_active and self.time_based_enabled:
-				self.reactor.register_timer(self._background_task, self.reactor.monotonic())
+			if self.background_timer is not None and self.time_based_enabled:
+				self.reactor.update_timer(self.background_timer, self.reactor.NOW)
 				
 		except Exception as e:
 			logging.exception("Error handling layer change")
@@ -1757,8 +1756,8 @@ class PowerLossRecovery:
 			self._save_current_state()
 			
 			# Trigger the next background task immediately if active
-			if self.is_active and self.time_based_enabled:
-				self.reactor.register_timer(self._background_task, self.reactor.monotonic())
+			if self.background_timer is not None and self.time_based_enabled:
+				self.reactor.update_timer(self.background_timer, self.reactor.NOW)
 				
 		except Exception as e:
 			logging.exception("Error handling extruder activation")
@@ -1786,7 +1785,8 @@ class PowerLossRecovery:
 				logging.info("PowerLossRecovery: Ready state - starting background task")
 			
 			# Start periodic timer with immediate first run
-			self.reactor.register_timer(self._background_task, self.reactor.NOW)
+			self.background_timer = self.reactor.register_timer(
+				self._background_task, self.reactor.NOW)
 			
 		except Exception as e:
 			logging.exception("Error during PowerLossRecovery ready state")
@@ -2012,6 +2012,7 @@ class PowerLossRecovery:
 		Create a modified version of the last printed gcode file for power loss recovery.
 		The new file will start from the last saved position.
 		"""
+		started = False
 		try:
 			
 			self.resuming_print = True  # Set flag to disable state saving
@@ -2057,6 +2058,7 @@ class PowerLossRecovery:
 				# Load and start the print
 				basename = os.path.basename(output_file)
 				self.gcode.run_script_from_command(f'SDCARD_PRINT_FILE FILENAME="{basename}"')
+				started = True
 				
 				msg = [
 					f"Created and started power loss recovery file: {basename}",
@@ -2070,6 +2072,9 @@ class PowerLossRecovery:
 			
 		except Exception as e:
 			gcmd.respond_info(f"Error processing PLR resume: {str(e)}")
+		finally:
+			if not started:
+				self.resuming_print = False
 	
 	
 	def _modify_gcode_file(self, input_file: str, file_position: int) -> Optional[str]:
@@ -2118,15 +2123,13 @@ class PowerLossRecovery:
 			current_position = 0
 			last_layer_z = None
 			
-			# Buffer to track potential layer change block
-			layer_block_lines = []
+			# Track layer metadata without retaining its G-code text.
 			in_layer_block = False
 			
 			with open(backup_file, 'r') as infile, open(input_file, 'w') as outfile:
 				in_setup_section = False
 				in_comment_block = False
 				in_executable_block = False
-				comment_buffer = []
 				
 				for line in infile:
 					current_position += len(line)
@@ -2146,9 +2149,7 @@ class PowerLossRecovery:
 					if current_position < file_position:
 						if stripped_line == ";LAYER_CHANGE":
 							in_layer_block = True
-							layer_block_lines = [line]
 						elif in_layer_block:
-							layer_block_lines.append(line)
 							if stripped_line.startswith(";Z:"):
 								try:
 									last_layer_z = float(stripped_line[3:])
@@ -2156,23 +2157,19 @@ class PowerLossRecovery:
 									pass
 							elif not stripped_line.startswith(";"):
 								in_layer_block = False
-								layer_block_lines = []
 					
 					# Handle comment blocks, but not if we're in an executable block
 					if not in_executable_block:
 						if not in_comment_block and stripped_line.startswith(';') and not stripped_line.startswith(';;'):
 							in_comment_block = True
-							comment_buffer = [line]
+							outfile.write(line)
 							continue
 						elif in_comment_block:
 							if stripped_line.startswith(';'):
-								comment_buffer.append(line)
+								outfile.write(line)
 								continue
 							else:
 								in_comment_block = False
-								for comment_line in comment_buffer:
-									outfile.write(comment_line)
-								comment_buffer = []
 					
 					# Process placeholders if we're not in a comment block or we're in an executable block
 					if not in_comment_block or in_executable_block:
@@ -2224,11 +2221,6 @@ class PowerLossRecovery:
 						# Write comment lines as-is if not in setup section
 						outfile.write(line)
 					
-				# Write any remaining comment buffer at EOF
-				if comment_buffer:
-					for line in comment_buffer:
-						outfile.write(line)
-			
 			if not (found_setup and found_gcode_start):
 				if self.debug_mode:
 					self._debug_log("PowerLossRecovery: Required placeholders not found in gcode file")
