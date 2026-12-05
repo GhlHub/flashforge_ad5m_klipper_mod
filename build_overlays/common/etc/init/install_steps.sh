@@ -2,6 +2,7 @@
 # This script is called once during install after initial
 # setup of the chroot (executed within the chroot)
 set -ex
+export PATH=/sbin:/bin:/usr/sbin:/usr/bin
 
 # prepare swap
 fallocate -l 128M /mnt/swap
