@@ -32,7 +32,8 @@ MOONRAKER_DEPENDENCIES = \
 	python-preprocess-cancellation \
 	python-uvloop \
 	python-pre-commit \
-	python-libnacl
+	python-libnacl \
+	python-lmdb
 
 define MOONRAKER_INSTALL_TARGET_CMDS
 	mkdir -p $(TARGET_DIR)/opt/moonraker/
