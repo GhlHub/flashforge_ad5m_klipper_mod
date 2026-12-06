@@ -52,6 +52,7 @@ You are welcome to participate int the [GitHub Discussions](https://github.com/x
 
 Due to the beta stage of Klipper Mod the documentation is not fully-completed. The documentation is split into several topics:
 
+- [Changes in this branch](docs/BRANCH_CHANGES.md)
 - [Install](docs/INSTALL.md): How to install Klipper Mod
 - [Uninstall](docs/UNINSTALL.md): Uninstall Klipper Mod
 - [Slicing](docs/SLICING.md): Configure your Slicer for Klipper
