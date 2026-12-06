@@ -1,0 +1,74 @@
+Subject: [PATCH] Show live temperatures in prompts
+
+diff --git a/ks_includes/widgets/prompts.py b/ks_includes/widgets/prompts.py
+index 57288c6..8a33c55 100644
+--- a/ks_includes/widgets/prompts.py
++++ b/ks_includes/widgets/prompts.py
+@@ -15,6 +15,8 @@ class Prompt:
+         self.buttons = []
+         self.id = 1
+         self.prompt = None
++        self.temperature_sensor = None
++        self.temperature_label = None
+         self.scroll_box = Gtk.Box(
+             orientation=Gtk.Orientation.VERTICAL,
+         )
+@@ -37,6 +39,9 @@ class Prompt:
+         elif data.startswith('prompt_text'):
+             self.text = data.replace('prompt_text ', '')
+             return
++        elif data.startswith('prompt_temperature '):
++            self.temperature_sensor = data.split(' ', 1)[1].strip()
++            return
+         elif data.startswith('prompt_button '):
+             data = data.replace('prompt_button ', '')
+             params = data.split('|')
+@@ -109,6 +114,12 @@ class Prompt:
+         self.scroll_box.add(label)
+         self.scroll_box.reorder_child(label, 0)
+ 
++        if self.temperature_sensor:
++            self.temperature_label = Gtk.Label(wrap=True, label=_("Waiting for temperature"))
++            self.scroll_box.add(self.temperature_label)
++            self.scroll_box.reorder_child(self.temperature_label, 1)
++            self.update_temperature()
++
+         scroll = self.gtk.ScrolledWindow(steppers=False)
+         scroll.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+         scroll.add(self.scroll_box)
+@@ -129,6 +140,16 @@ class Prompt:
+         self.prompt.connect("delete-event", self.close)
+         self.screen.screensaver.close()
+ 
++    def update_temperature(self, changed=None):
++        if self.temperature_label is None:
++            return
++        if changed is not None and self.temperature_sensor not in changed:
++            return
++        status = self.screen.printer.get_stat(self.temperature_sensor)
++        current, target = status.get("temperature"), status.get("target")
++        if current is not None and target is not None:
++            self.temperature_label.set_markup(f"<big>{current:.1f} °C / {target:.1f} °C</big>")
++
+     def response(self, dialog, response_id):
+         for button in self.buttons:
+             if button['response'] == response_id:
+@@ -142,4 +163,5 @@ class Prompt:
+         if self.prompt is not None:
+             self.gtk.remove_dialog(self.prompt)
+         self.prompt = None
++        self.temperature_label = None
+         self.screen.prompt = None
+diff --git a/screen.py b/screen.py
+index 524a279..0c5e5d3 100755
+--- a/screen.py
++++ b/screen.py
+@@ -866,6 +866,8 @@ class KlipperScreen(Gtk.Window):
+             return
+         elif action == "notify_status_update" and self.printer.state != "shutdown":
+             self.printer.process_update(data)
++            if self.prompt is not None:
++                self.prompt.update_temperature(data)
+             if 'manual_probe' in data and data['manual_probe']['is_active'] and 'zcalibrate' not in self._cur_panels:
+                 self.show_panel("zcalibrate")
+             if "screws_tilt_adjust" in data and 'bed_level' not in self._cur_panels:
