@@ -8,8 +8,11 @@ Klipper Mod for the AD5M is designed to be fully removable and not break any fun
 
 ## Installation
 
-The mod uses the same installation mechanism as the stock software:
-1) Download the latest `Adventurer5M-KlipperMod*.tgz` update file from the [Release](https://github.com/xblax/flashforge_ad5m_klipper_mod/releases) page onto a USB flash drive.
+The [GhlHub `v00.06-beta-ghlhub.1` release](https://github.com/GhlHub/flashforge_ad5m_klipper_mod/releases/tag/v00.06-beta-ghlhub.1) contains this fork’s KlipperScreen installer for the Adventurer 5M and its SHA-256 checksum. The package contains build `v00.06-beta-6-g3339428`. See the [branch changes](BRANCH_CHANGES.md) for details and the [upstream releases](https://github.com/xblax/flashforge_ad5m_klipper_mod/releases) for builds from the original project.
+
+The mod uses the same installation mechanism as the stock software.
+
+1) Copy the `Adventurer5M-KlipperMod*.tgz` installer as-is to the root of a FAT32 USB drive.
 2) Plug in the drive before starting the printer
 3) The display indicates when the system files have been installed
 4) Remove the installer USB drive and restart the printer. On the first Klipper Mod boot, wait for both MCU updates to finish before printing.

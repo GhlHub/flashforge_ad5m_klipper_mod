@@ -39,7 +39,7 @@ All features of the mod run directly on the printer built-in system (Allwinner T
 
 ## Getting Started
 
-Download the latest [Release Build](https://github.com/xblax/flashforge_ad5m_klipper_mod/releases) and read through the documentation for [Installation](docs/INSTALL.md) and [Slicing](docs/SLICING.md). Also make yourself familiar with the [Uninstall](docs/UNINSTALL.md) methods, to get rid of the mod if you don't like it.
+This fork provides a [GhlHub KlipperScreen installer for the Adventurer 5M](https://github.com/GhlHub/flashforge_ad5m_klipper_mod/releases/tag/v00.06-beta-ghlhub.1). See the [installation guide](docs/INSTALL.md) for download and USB setup instructions, including links to the upstream builds. See the [slicing guide](docs/SLICING.md) for slicer setup and the [uninstall guide](docs/UNINSTALL.md) for restoring stock operation.
 
 The Klipper Mod for AD5M (Pro) is currently provided in three variants: 
 - Default headless variant without an on-screen GUI control application
