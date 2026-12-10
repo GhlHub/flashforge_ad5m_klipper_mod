@@ -1,0 +1,1236 @@
+From e4bfd8a17c36dc3213e7fd4ba028ba00db375838 Mon Sep 17 00:00:00 2001
+From: Codex <codex@localhost>
+Date: Thu, 10 Dec 2026 07:48:41 -0800
+Subject: [PATCH 1/2] Port Flashforge Adventurer 5M hardware support to Klipper
+ 0.14
+
+---
+ klippy/extras/flashforge_loadcell.py | 309 ++++++++++++++++++++++
+ klippy/extras/flashforge_tvoc.py     | 130 +++++++++
+ klippy/extras/virtual_sdcard.py      |   1 +
+ src/generic/armcm_reset.c            |  23 ++
+ src/stm32/Kconfig                    |  47 +++-
+ src/stm32/Makefile                   |   6 +
+ src/stm32/flashforge_load_cell.c     | 380 +++++++++++++++++++++++++++
+ src/stm32/flashforge_tvoc.c          | 203 ++++++++++++++
+ src/stm32/stm32f1.c                  |   3 +
+ 9 files changed, 1097 insertions(+), 5 deletions(-)
+ create mode 100644 klippy/extras/flashforge_loadcell.py
+ create mode 100644 klippy/extras/flashforge_tvoc.py
+ create mode 100644 src/stm32/flashforge_load_cell.c
+ create mode 100644 src/stm32/flashforge_tvoc.c
+
+diff --git a/klippy/extras/flashforge_loadcell.py b/klippy/extras/flashforge_loadcell.py
+new file mode 100644
+index 00000000..3392a11f
+--- /dev/null
++++ b/klippy/extras/flashforge_loadcell.py
+@@ -0,0 +1,309 @@
++import logging
++import mcu
++
++from enum import Enum
++
++MCU_FLASHFORGE_RESPONSE = ("flashforge_loadcell_response status=%s command=%s value=%i"
++                         " raw_response=%s")
++
++MCU_CMD_FLASHFORGE_H1 = "flashforge_loadcell_h1"
++MCU_CMD_FLASHFORGE_H2 = "flashforge_loadcell_h2 weight=%u"
++MCU_CMD_FLASHFORGE_H3 = "flashforge_loadcell_h3 weight=%u"
++MCU_CMD_FLASHFORGE_H7 = "flashforge_loadcell_h7"
++MCU_CMD_FLASHFORGE_TEST = "flashforge_loadcell_test_cmd cmd=%*s"
++
++
++class Commands(Enum):
++    H1 = 'H1'
++    H2 = 'H2'
++    H3 = 'H3'
++    H7 = 'H7'
++    TEST = 'TEST'
++
++_MCU_CMD_MAP = {
++    MCU_CMD_FLASHFORGE_H1: Commands.H1,
++    MCU_CMD_FLASHFORGE_H2: Commands.H2,
++    MCU_CMD_FLASHFORGE_H3: Commands.H3,
++    MCU_CMD_FLASHFORGE_H7: Commands.H7,
++    MCU_CMD_FLASHFORGE_TEST: Commands.TEST,
++}
++
++class MCUResponse:
++    def __init__(self, params):
++        self.params = params
++        self.command_name = self._decode(params.get('command'))
++        self.status = self._decode(params.get('status'), 'unknown')
++        self.raw_response = self._decode(params.get('raw_response'))
++        try:
++            self.value = int(params.get('value', 0))
++        except (ValueError, TypeError):
++            self.value = 0
++
++    def _decode(self, value, default=''):
++        if value is None: return default
++        if isinstance(value, str): return value
++        try: return value.decode('utf-8')
++        except: return default
++
++
++class FlashforgeLoadCell:
++    def __init__(self, config):
++        self.printer = config.get_printer()
++        self.reactor = self.printer.get_reactor()
++        self.gcode = self.printer.lookup_object('gcode')
++        self.name = config.get_name().split()[-1]
++        self.mcu = mcu.get_printer_mcu(self.printer, config.get('mcu'))
++        self.mcu.register_serial_response(self._handle_flashforge_response,
++                                          MCU_FLASHFORGE_RESPONSE)
++        self.active_command = None
++        self.logger = logging.getLogger('klippy')
++        self.last_weight_grams = 0
++        self.tare_threshold = config.getint('tare_threshold', 50, 0)
++        self.tare_timeout = config.getfloat('tare_timeout', 10.0, 0.)
++        self.supported_cmds = {}
++        self.gcode.register_command(
++            "FLASHFORGE_LOAD_CELL_TARE",
++            self.cmd_LOAD_CELL_TARE,
++            desc="Starts the weight tare (zeroing) procedure"
++        )
++        self.gcode.register_command(
++            "FLASHFORGE_LOAD_CELL_CALIBRATE",
++            self.cmd_LOAD_CELL_CALIBRATE,
++            desc="Sends a calibration command"
++        )
++        self.gcode.register_command(
++            "FLASHFORGE_LOAD_CELL_SAVE_CALIBRATION",
++            self.cmd_LOAD_CELL_SAVE_CALIBRATION,
++            desc="Sends calibration save command"
++        )
++        self.gcode.register_command(
++            "FLASHFORGE_GET_LOAD_CELL_WEIGHT",
++            self.cmd_GET_LOAD_CELL_WEIGHT,
++            desc="Queries and displays the current weight"
++        )
++        self.gcode.register_command(
++            "FLASHFORGE_LOAD_CELL_TEST",
++            self.cmd_LOAD_CELL_TEST,
++            desc="Sends an arbitrary command to the loadcell"
++        )
++        self.printer.register_event_handler("klippy:connect", self._handle_connect)
++
++    def _handle_connect(self):
++        for cmd_name in (
++            MCU_CMD_FLASHFORGE_H1,
++            MCU_CMD_FLASHFORGE_H2,
++            MCU_CMD_FLASHFORGE_H3,
++            MCU_CMD_FLASHFORGE_H7,
++            MCU_CMD_FLASHFORGE_TEST
++        ):
++            cmd = self.mcu.try_lookup_command(cmd_name)
++            if not cmd:
++                raise Exception(
++                    f"{self.name}: Required MCU command '{cmd_name}' is not available. Check your firmware."
++                )
++            self.supported_cmds[cmd_name] = cmd
++
++    def _handle_flashforge_response(self, params):
++        response = MCUResponse(params)
++        self.logger.debug(f"{self.name}: Received response: {response.command_name}, status: {response.status}")
++
++        if self.active_command:
++            expected_cmd = self.active_command.get('cmd')
++            if response.command_name == expected_cmd.value:
++                completion = self.active_command.get('completion')
++                if not completion.test():
++                    self.reactor.async_complete(completion, response)
++                return
++
++        if response.command_name == Commands.H7.value and response.status == 'ok':
++            self.last_weight_grams = response.value
++
++    def _send_and_wait(self, command_name, params_list=None):
++        if self.active_command:
++            raise self.printer.command_error(f"{self.name}: Another G-Code command is already in progress.")
++
++        cmd_obj = self.supported_cmds.get(command_name)
++        cmd_enum = _MCU_CMD_MAP.get(command_name)
++        if not cmd_obj or not cmd_enum:
++            raise self.printer.command_error(f"{self.name}: MCU command '{command_name}' not found.")
++
++        completion = self.reactor.completion()
++        self.active_command = {'cmd': cmd_enum, 'completion': completion}
++
++        try:
++            if params_list:
++                cmd_obj.send(params_list)
++            else:
++                cmd_obj.send()
++
++            response = completion.wait(self.reactor.monotonic() + 0.6)
++
++            if response is None:
++                raise self.printer.command_error(f"{self.name}: MCU command '{cmd_enum.value}' timed out.")
++
++            if response.status != 'ok':
++                self._handle_mcu_error(response, command_name)
++
++            return response
++        finally:
++            self.active_command = None
++
++    def _handle_mcu_error(self, response: MCUResponse, cmd_name_fallback):
++        cmd_name = response.command_name or cmd_name_fallback
++        raise self.printer.command_error(
++            f"{self.name}: Command '{cmd_name}' failed with status "
++            f"'{response.status}'. MCU Response: '{response.raw_response}'")
++
++    def cmd_GET_LOAD_CELL_WEIGHT(self, gcmd):
++        response = self._send_and_wait(MCU_CMD_FLASHFORGE_H7)
++        self.last_weight_grams = response.value
++        gcmd.respond_info(f"{self.name}: Weight: {response.value} grams")
++
++    def cmd_LOAD_CELL_TARE(self, gcmd):
++        gcmd.respond_info(f"{self.name}: Starting tare procedure...")
++        deadline = self.reactor.monotonic() + self.tare_timeout
++        while self.reactor.monotonic() < deadline:
++            try:
++                self._send_and_wait(MCU_CMD_FLASHFORGE_H1)
++                response = self._send_and_wait(MCU_CMD_FLASHFORGE_H7)
++            except self.printer.command_error as e:
++                raise gcmd.error(f"{self.name}: Tare step failed: {e}")
++
++            if abs(response.value) <= self.tare_threshold:
++                gcmd.respond_info(f"{self.name}: Tare successful. Final weight: {response.value}g")
++                return
++
++            gcmd.respond_info(f"{self.name}: Weight is {response.value}g, retrying...")
++            self.reactor.pause(self.reactor.monotonic() + 0.2)
++        raise gcmd.error(f"{self.name}: Tare failed to complete within {self.tare_timeout}s.")
++
++    def cmd_LOAD_CELL_CALIBRATE(self, gcmd):
++        weight = gcmd.get_int('WEIGHT', 500, 0)
++        self._send_and_wait(MCU_CMD_FLASHFORGE_H2, params_list=[weight])
++        gcmd.respond_info(f"{self.name}: Calibrate command sent.")
++
++    def cmd_LOAD_CELL_SAVE_CALIBRATION(self, gcmd):
++        weight = gcmd.get_int('WEIGHT', 200, 0, 500)
++        self._send_and_wait(MCU_CMD_FLASHFORGE_H3, params_list=[weight])
++        gcmd.respond_info(f"{self.name}: Save calibration command sent.")
++
++    def cmd_LOAD_CELL_TEST(self, gcmd):
++        cmd_str = gcmd.get('CMD', None)
++        if cmd_str is None:
++            raise gcmd.error(f"{self.name}: No CMD parameter provided.")
++
++        cmd_bytes = cmd_str.encode('utf-8')
++        response = self._send_and_wait(MCU_CMD_FLASHFORGE_TEST, params_list=[cmd_bytes])
++        gcmd.respond_info(f"{self.name}: Response: {response.raw_response}")
++
++    def get_status(self, eventtime):
++        return {'force_g': self.last_weight_grams}
++
++class LoadCellSensor:
++    def __init__(self, config, loadcell):
++        self.loadcell = loadcell
++        self.printer = config.get_printer()
++        self.gcode = self.printer.lookup_object('gcode')
++        self.reactor = self.printer.get_reactor()
++        self.name = config.get_name().split()[-1]
++        self.logger = logging.getLogger('klippy')
++        self.sample_interval = config.getfloat('sample_interval', 0.2, 0.1)
++        self.check_only_when_printing = config.getboolean('check_only_when_printing', True)
++        try:
++            self.pause_resume = self.printer.load_object(
++                config, "pause_resume")
++        except config.error:
++            raise self.printer.config_error(
++                f"{self.name} requires [pause_resume] to work,"
++                " please add it to your config!")
++        self.max_force = config.getint('max_force', 900, 0)
++        self.default_max_force = self.max_force
++        self.overload_action = config.getchoice("overload_action", ["shutdown", "pause"], default="shutdown")
++        self.default_overload_action = self.overload_action
++        self.sample_timer = self.reactor.register_timer(self._sample)
++        self._callback = None
++
++        self.gcode.register_command("FLASHFORGE_LOAD_CELL_SET_MAX_FORCE",
++                                   self.cmd_SET_LOADCELL_MAX_FORCE,
++                                   desc=f'Set max force and overload action for loadcell sensor')
++
++        self.printer.register_event_handler("klippy:connect", self._handle_connect)
++
++    def _handle_connect(self):
++        self.reactor.update_timer(self.sample_timer, self.reactor.NOW)
++
++    def _sample(self, eventtime):
++        try:
++            cmd_obj = self.loadcell.supported_cmds.get(MCU_CMD_FLASHFORGE_H7)
++            if cmd_obj and not self.loadcell.active_command:
++                cmd_obj.send()
++        except Exception as e:
++            self.logger.warning(f"{self.loadcell.name}: Could not send H7 poll: {e}")
++        weight = self.loadcell.last_weight_grams
++        if weight > self.max_force:
++            idle_timeout = self.printer.lookup_object("idle_timeout")
++            is_printing = idle_timeout.get_status(eventtime)["state"] == "Printing"
++            if not self.check_only_when_printing or is_printing:
++                msg = f"{self.loadcell.name}: Max force exceeded. Last weight was: {weight}g"
++                if self.overload_action == "shutdown":
++                    self.printer.invoke_shutdown(msg)
++                    return self.reactor.NEVER
++                else:
++                    if not self.pause_resume.is_paused:
++                        self.logger.warning(msg)
++                        self.pause_resume.send_pause_command()
++                        self.gcode.run_script_from_command("PAUSE\nM400\n")
++        measured_time = self.reactor.monotonic()
++        if self._callback:
++            self._callback(self.loadcell.mcu.estimated_print_time(measured_time), weight)
++
++        return measured_time + self.sample_interval
++
++    def cmd_SET_LOADCELL_MAX_FORCE(self, gcmd):
++        reset = gcmd.get_int('RESET', 0, 0, 1)
++
++        if reset:
++            self.max_force = self.default_max_force
++            self.overload_action = self.default_overload_action
++            gcmd.respond_info(
++                f"{self.loadcell.name}: Max force reset to default value: {self.max_force}g; "
++                f"overload action reset to default value:'{self.overload_action}'"
++            )
++        else:
++            force = gcmd.get_int('FORCE', self.max_force, 0)
++            overload_action = gcmd.get('ACTION', self.overload_action, lambda x: str(x) if str(x) in ['shutdown', 'pause'] else None)
++            if not isinstance(overload_action, str):
++                raise gcmd.error("Must be 'shutdown' or 'pause'")
++            old_force = self.max_force
++            old_action = self.overload_action
++            self.max_force = force
++            self.overload_action = overload_action
++            gcmd.respond_info(
++                f"{self.loadcell.name}: Max force changed from {old_force}g to {self.max_force}g; "
++                f"overload action changed from '{old_action}' to '{self.overload_action}'"
++            )
++
++    def setup_callback(self, cb):
++        self._callback = cb
++
++    def get_report_time_delta(self):
++        return self.sample_interval
++
++    def setup_minmax(self, min_temp, max_temp):
++        pass
++
++    def get_temp(self, eventtime):
++        return self.loadcell.last_weight_grams, 0
++
++    def get_status(self, eventtime):
++        return {'temperature': self.loadcell.last_weight_grams, **self.loadcell.get_status(eventtime)}
++
++
++def load_config(config):
++    loadcell = FlashforgeLoadCell(config)
++    pheaters = config.get_printer().load_object(config, "heaters")
++    pheaters.add_sensor_factory(
++        "flashforge_loadcell",
++        lambda cfg: LoadCellSensor(cfg, loadcell)
++    )
++    return loadcell
+diff --git a/klippy/extras/flashforge_tvoc.py b/klippy/extras/flashforge_tvoc.py
+new file mode 100644
+index 00000000..9cdb76e3
+--- /dev/null
++++ b/klippy/extras/flashforge_tvoc.py
+@@ -0,0 +1,130 @@
++import logging
++import mcu
++
++MCU_TVOC_RESPONSE = ("flashforge_tvoc_response co2=%u tvoc=%u hcho=%u status=%s")
++
++REPORT_TIME = 0.5
++
++class MCUResponse:
++    def __init__(self, params):
++        self.params = params
++        self.status = self._decode(params.get('status'), 'unknown')
++        try:
++            self.tvoc = int(params.get('tvoc', 0))
++            self.co2 = int(params.get('co2', 0))
++            self.hcho = int(params.get('hcho', 0))
++        except:
++            self.tvoc = 0
++            self.co2 = 0
++            self.hcho = 0
++
++    def _decode(self, value, default=''):
++        if value is None:
++            return default
++        if isinstance(value, str):
++            return value
++        try:
++            return value.decode('utf-8')
++        except:
++            return default
++
++class FlashforgeTVOC:
++    def __init__(self, config):
++        self.printer = config.get_printer()
++        self.gcode = self.printer.lookup_object('gcode')
++        self.name = config.get_name().split()[-1]
++        self.mcu = mcu.get_printer_mcu(self.printer, config.get('mcu'))
++        self.mcu.register_serial_response(self._handle_tvoc_response,
++                                          MCU_TVOC_RESPONSE)
++        self.logger = logging.getLogger('klippy')
++
++        self.last_tvoc_value = 0
++        self.last_co2_value = 0
++        self.last_hcho_value = 0
++        self.last_status = 'unknown'
++
++        self.gcode.register_command(
++            "FLASHFORGE_GET_TVOC",
++            self.cmd_GET_TVOC,
++            desc="Get current TVOC reading from sensor"
++        )
++
++    def _handle_tvoc_response(self, params):
++        response = MCUResponse(params)
++        self.logger.debug(f"{self.name}:"
++                         f"TVOC: {response.tvoc} µg/m³, "
++                         f"CO2: {response.co2} ppm, "
++                         f"HCHO: {response.hcho} µg/m³, "
++                         f"Status: {response.status}")
++
++        self.last_tvoc_value = response.tvoc
++        self.last_co2_value = response.co2
++        self.last_hcho_value = response.hcho
++        self.last_status = response.status
++
++    def cmd_GET_TVOC(self, gcmd):
++        gcmd.respond_info(
++            f"{self.name}: "
++            f"TVOC: {self.last_tvoc_value} µg/m³, "
++            f"CO2: {self.last_co2_value} ppm, "
++            f"Formaldehyde: {self.last_hcho_value} µg/m³, "
++            f"Status: {self.last_status}"
++        )
++
++    def get_status(self, eventtime):
++        return {
++            'tvoc': self.last_tvoc_value,
++            'co2': self.last_co2_value,
++            'hcho': self.last_hcho_value,
++            'status': self.last_status,
++        }
++
++class TVOCSensor:
++    def __init__(self, config, tvoc):
++        self.tvoc = tvoc
++        self.printer = config.get_printer()
++        self.reactor = self.printer.get_reactor()
++        self.name = config.get_name().split()[-1]
++        self.logger = logging.getLogger('klippy')
++
++        self.sample_timer = self.reactor.register_timer(self._sample)
++
++        self._callback = None
++
++        self.printer.register_event_handler("klippy:connect", self._handle_connect)
++
++    def _handle_connect(self):
++        self.reactor.update_timer(self.sample_timer, self.reactor.NOW)
++
++    def _sample(self, eventtime):
++        measured_time = self.reactor.monotonic()
++        if self._callback:
++            self._callback(self.tvoc.mcu.estimated_print_time(measured_time), self.tvoc.last_tvoc_value)
++        return measured_time + REPORT_TIME
++
++    def setup_callback(self, cb):
++        self._callback = cb
++
++    def get_report_time_delta(self):
++        return REPORT_TIME
++
++    def setup_minmax(self, min_temp, max_temp):
++        pass
++
++    def get_temp(self, eventtime):
++        return self.tvoc.last_tvoc_value, 0
++
++    def get_status(self, eventtime):
++        return {'temperature': self.tvoc.last_tvoc_value, **self.tvoc.get_status(eventtime)}
++
++
++def load_config(config):
++    tvoc = FlashforgeTVOC(config)
++
++    pheaters = config.get_printer().load_object(config, "heaters")
++    pheaters.add_sensor_factory(
++        "flashforge_tvoc",
++        lambda cfg: TVOCSensor(cfg, tvoc)
++    )
++
++    return tvoc
+diff --git a/klippy/extras/virtual_sdcard.py b/klippy/extras/virtual_sdcard.py
+index 01489ebe..c3f38539 100644
+--- a/klippy/extras/virtual_sdcard.py
++++ b/klippy/extras/virtual_sdcard.py
+@@ -211,6 +211,7 @@ class VirtualSD:
+         self.file_position = 0
+         self.file_size = fsize
+         self.print_stats.set_current_file(filename)
++        self.printer.send_event("virtual_sdcard:load_file")
+     def cmd_M24(self, gcmd):
+         # Start/resume SD print
+         self.do_resume()
+diff --git a/src/generic/armcm_reset.c b/src/generic/armcm_reset.c
+index 2b411071..2a36c124 100644
+--- a/src/generic/armcm_reset.c
++++ b/src/generic/armcm_reset.c
+@@ -41,10 +41,33 @@ try_request_canboot(void)
+     canboot_reset(CANBOOT_REQUEST);
+ }
+ 
++#if CONFIG_FLASHFORGE_EBOARD_BOOTLOADER
++static void
++flashforge_command_reset(void)
++{
++    // Notify bootloader to immediately launch application after reset
++
++    irq_disable();
++    // Enable PWR and BKP peripheral clocks
++    RCC->APB1ENR |= RCC_APB1ENR_PWREN | RCC_APB1ENR_BKPEN;
++    // Allow access to the backup domain
++    PWR->CR |= PWR_CR_DBP;
++    // Write magic value into backup register DR1
++    BKP->DR1 = 0x1234;
++    PWR->CR &= ~PWR_CR_DBP;
++
++    NVIC_SystemReset();
++}
++#endif
++
+ void
+ command_reset(uint32_t *args)
+ {
++#if CONFIG_FLASHFORGE_EBOARD_BOOTLOADER
++    flashforge_command_reset();
++#else
+     canboot_reset(CANBOOT_BYPASS);
+     NVIC_SystemReset();
++#endif
+ }
+ DECL_COMMAND_FLAGS(command_reset, HF_IN_SHUTDOWN, "reset");
+diff --git a/src/stm32/Kconfig b/src/stm32/Kconfig
+index e9aa0879..a397ee6d 100644
+--- a/src/stm32/Kconfig
++++ b/src/stm32/Kconfig
+@@ -103,14 +103,26 @@ choice
+     config MACH_STM32L412
+         bool "STM32L412"
+         select MACH_STM32L4
+-    config MACH_N32G452
+-        bool "Nation N32G452"
++    config MACH_N32G452xB
++        bool "Nation N32G452xB"
++        select MACH_STM32F1
++        select MACH_N32G45x
++        select MACH_N32G452
++    config MACH_N32G455xB
++        bool "Nation N32G455xB"
++        select MACH_STM32F1
+         select MACH_N32G45x
++        select MACH_N32G455
++    config MACH_N32G455xC
++        bool "Nation N32G455xC"
+         select MACH_STM32F1
+-    config MACH_N32G455
+-        bool "Nation N32G455"
+         select MACH_N32G45x
++        select MACH_N32G455
++    config MACH_N32G455xE
++        bool "Nation N32G455xE"
+         select MACH_STM32F1
++        select MACH_N32G45x
++        select MACH_N32G455
+ endchoice
+ 
+ config MACH_STM32F103x6
+@@ -149,6 +161,10 @@ config MACH_STM32L4
+     bool
+ config MACH_N32G45x
+     bool
++config MACH_N32G452
++    bool
++config MACH_N32G455
++    bool
+ config HAVE_STM32_USBFS
+     bool
+     default y if MACH_STM32F0x2 || MACH_STM32G0Bx || MACH_STM32L4 || MACH_STM32G4
+@@ -257,7 +273,8 @@ config RAM_SIZE
+     default 0x9000 if MACH_STM32G07x
+     default 0x24000 if MACH_STM32G0Bx
+     default 0x20000 if MACH_STM32H7
+-    default 0x10000 if MACH_N32G45x
++    default 0x10000 if MACH_N32G452xB || MACH_N32G455xB
++    default 0x20000 if MACH_N32G455xC || MACH_N32G455xE
+ 
+ config STACK_SIZE
+     int
+@@ -558,3 +575,23 @@ config STM32_CANBUS_PH13_PH14
+     default y if STM32_MMENU_CANBUS_PH13_PH14 || STM32_CMENU_CANBUS_PH13_PH14
+ 
+ endif
++
++config FLASHFORGE_EBOARD_BOOTLOADER
++    bool "Use the Flashforge AD5M toolhead serial bootloader"
++    depends on MACH_N32G455 && STM32_FLASH_START_10000 && SERIAL
++    help
++      Support entry into and bypass of the factory AD5M toolhead bootloader.
++
++config FLASHFORGE_LOADCELL
++    bool "Enable Flashforge Load Cell support"
++    depends on MACH_STM32F1 || MACH_N32G45x
++    help
++      Enable support for communicating with the Flashforge Load Cell via UART5.
++      Uses PC12 (TX) and PD2 (RX) by default.
++
++config FLASHFORGE_TVOC
++    bool "Enable Flashforge TVOC support"
++    depends on MACH_STM32F1 || MACH_N32G45x
++    help
++      Enable support for communicating with the Flashforge TVOC via UART4.
++      Uses PC10 (TX) and PC11 (RX) by default.
+diff --git a/src/stm32/Makefile b/src/stm32/Makefile
+index 3c158d51..58bfb3c7 100644
+--- a/src/stm32/Makefile
++++ b/src/stm32/Makefile
+@@ -89,6 +89,8 @@ src-$(CONFIG_USBCANBUS) += $(usb-src-y) $(canbus-src-y)
+ src-$(CONFIG_USBCANBUS) += stm32/chipid.c generic/usb_canbus.c
+ src-$(CONFIG_WANT_HARD_PWM) += stm32/hard_pwm.c
+ src-$(CONFIG_HAVE_GPIO_SDIO) += stm32/sdio.c
++src-$(CONFIG_FLASHFORGE_LOADCELL) += stm32/flashforge_load_cell.c
++src-$(CONFIG_FLASHFORGE_TVOC) += stm32/flashforge_tvoc.c
+ 
+ # Binary output file rules
+ target-y += $(OUT)klipper.bin
+@@ -97,6 +99,10 @@ $(OUT)klipper.bin: $(OUT)klipper.elf
+ 	@echo "  Creating bin file $@"
+ 	$(Q)$(OBJCOPY) -O binary $< $@
+ 
++$(OUT)klipper.hex: $(OUT)klipper.elf
++	@echo "  Creating hex file $@"
++	$(Q)$(OBJCOPY) -O ihex $< $@
++
+ # Flash rules
+ lib/hidflash/hid-flash:
+ 	@echo "  Building hid-flash"
+diff --git a/src/stm32/flashforge_load_cell.c b/src/stm32/flashforge_load_cell.c
+new file mode 100644
+index 00000000..259f0433
+--- /dev/null
++++ b/src/stm32/flashforge_load_cell.c
+@@ -0,0 +1,380 @@
++#include "autoconf.h"         // Main Klipper configuration
++#include "board/armcm_boot.h" // MCU specific boot functions
++#include "board/irq.h"        // Interrupt handling
++#include "board/misc.h"       // Misc utilities like enable_pclock
++#include "command.h"  // Klipper command declarations (DECL_COMMAND, etc.)
++#include "internal.h" // Klipper internals
++#include "sched.h"    // Klipper scheduler
++#include <stdint.h>   // Standard integer types
++#include <string.h>   // String functions (memset, strncpy, strstr)
++
++#define UARTx UART5
++#define UARTx_IRQn UART5_IRQn
++
++#define BAUDRATE 9600U
++#define RXBUF_SIZE 64
++#define TXBUF_SIZE 64
++
++#define FLASHFORGE_CMD_TIMEOUT timer_from_us(500000) // 500 ms
++#define CMD_QUEUE_SIZE 6
++
++static const char CMD_H1[] = "H1 \0\0\0\0\0\0\0";
++static const char CMD_H7[] = "H7 \0\0\0\0\0\0\0";
++
++struct queued_cmd {
++  char cmd_name[16];
++  char cmd_data[32];
++  size_t cmd_len;
++};
++
++static struct queued_cmd cmd_queue[CMD_QUEUE_SIZE];
++
++static volatile uint8_t cmdq_head = 0, cmdq_tail = 0;
++
++enum flashforge_state { FLASHFORGE_IDLE, FLASHFORGE_CMD_SENT };
++
++struct flashforge_bridge_state {
++  uint8_t rxbuf[RXBUF_SIZE];
++  volatile uint16_t rx_head, rx_tail;
++  uint8_t txbuf[TXBUF_SIZE];
++  volatile uint16_t tx_head, tx_tail;
++
++  enum flashforge_state state;
++  char last_cmd_name[16];
++  uint32_t cmd_sent_time;
++
++  volatile uint8_t line_ready;
++  volatile uint8_t rx_overflow;
++};
++
++static struct flashforge_bridge_state bridge;
++
++static struct task_wake loadcell_wake;
++
++static void flashforge_loadcell_response_send(const char *status,
++                                              const char *command,
++                                              int32_t value,
++                                              const char *raw_response) {
++  sendf("flashforge_loadcell_response status=%s command=%s value=%i "
++        "raw_response=%s",
++        status, command, value, raw_response);
++}
++
++static void flashforge_loadcell_send(const char *data, size_t len) {
++  irq_disable();
++  for (size_t i = 0; i < len; i++) {
++    uint16_t next = (bridge.tx_head + 1) % TXBUF_SIZE;
++    if (next != bridge.tx_tail) {
++      bridge.txbuf[bridge.tx_head] = data[i];
++      bridge.tx_head = next;
++    } else {
++      break;
++    }
++  }
++  if (bridge.tx_head != bridge.tx_tail) {
++    UARTx->CR1 |= USART_CR1_TXEIE;
++  }
++  irq_enable();
++}
++
++static void try_send_next_queued_command(void) {
++  if (bridge.state == FLASHFORGE_IDLE && cmdq_tail != cmdq_head) {
++    struct queued_cmd *slot = &cmd_queue[cmdq_tail];
++    bridge.state = FLASHFORGE_CMD_SENT;
++    strncpy(bridge.last_cmd_name, slot->cmd_name,
++            sizeof(bridge.last_cmd_name) - 1);
++    bridge.last_cmd_name[sizeof(bridge.last_cmd_name) - 1] = '\0';
++    bridge.cmd_sent_time = timer_read_time();
++    flashforge_loadcell_send(slot->cmd_data, slot->cmd_len);
++    cmdq_tail = (cmdq_tail + 1) % CMD_QUEUE_SIZE;
++  }
++}
++
++void LOADCELL_UARTx_IRQHandler(void) {
++  uint32_t sr = UARTx->SR;
++
++  if (sr & (USART_SR_ORE | USART_SR_NE | USART_SR_FE | USART_SR_PE)) {
++    if (sr & USART_SR_ORE) {
++      (void)UARTx->DR;
++    }
++    UARTx->SR &= ~(USART_SR_NE | USART_SR_FE | USART_SR_PE);
++  }
++
++  if (sr & USART_SR_RXNE) {
++    char d = UARTx->DR;
++    uint16_t next = (bridge.rx_head + 1) % RXBUF_SIZE;
++    if (next != bridge.rx_tail) {
++      bridge.rxbuf[bridge.rx_head] = d;
++      bridge.rx_head = next;
++      if (d == '\n') {
++        bridge.line_ready = 1;
++        sched_wake_task(&loadcell_wake);
++      }
++    } else {
++      bridge.rx_overflow = 1;
++      sched_wake_task(&loadcell_wake);
++    }
++  }
++
++  if ((sr & USART_SR_TXE) && (UARTx->CR1 & USART_CR1_TXEIE)) {
++    if (bridge.tx_tail != bridge.tx_head) {
++      UARTx->DR = bridge.txbuf[bridge.tx_tail];
++      bridge.tx_tail = (bridge.tx_tail + 1) % TXBUF_SIZE;
++    } else {
++      UARTx->CR1 &= ~USART_CR1_TXEIE;
++    }
++  }
++}
++
++static int32_t parse_weight_from_response(char *line) {
++  char buf[RXBUF_SIZE];
++  strncpy(buf, line, sizeof(buf));
++  buf[sizeof(buf) - 1] = '\0';
++
++  char *saveptr;
++  char *token;
++  token = strtok_r(buf, " ", &saveptr);
++  for (int idx = 0; idx < 4 && token; idx++) {
++    token = strtok_r(NULL, " ", &saveptr);
++  }
++  if (!token) {
++    return 0;
++  }
++  char *p = token;
++  int sign = 1;
++  if (*p == '-') {
++    sign = -1;
++    p++;
++  } else if (*p == '+') {
++    p++;
++  }
++  if (!(*p >= '0' && *p <= '9')) {
++    return 0;
++  }
++  int32_t val = 0;
++  while (*p >= '0' && *p <= '9') {
++    val = val * 10 + (*p - '0');
++    p++;
++  }
++  return sign * val;
++}
++
++static void process_received_line(void) {
++  irq_disable();
++  uint16_t head = bridge.rx_head;
++  uint16_t tail = bridge.rx_tail;
++  bridge.line_ready = 0;
++  irq_enable();
++
++  if (tail == head || bridge.state != FLASHFORGE_CMD_SENT) {
++    if (tail != head) {
++      bridge.rx_tail = head;
++    }
++    return;
++  }
++
++  char line[RXBUF_SIZE];
++  size_t len = 0;
++  uint16_t pos = tail;
++  while (pos != head && len < sizeof(line) - 1) {
++    char c = bridge.rxbuf[pos];
++    if (c != '\r' && c != '\n') {
++      line[len++] = c;
++    }
++    pos = (pos + 1) % RXBUF_SIZE;
++  }
++  line[len] = '\0';
++
++  bridge.rx_tail = head;
++
++  const char *status = "error";
++  if (strstr(line, "ok.")) {
++    status = "ok";
++  }
++
++  int32_t weight_value = 0;
++  if (strcmp(bridge.last_cmd_name, "H7") == 0 && strcmp(status, "ok") == 0) {
++    weight_value = parse_weight_from_response(line);
++  }
++  flashforge_loadcell_response_send(status, bridge.last_cmd_name, weight_value,
++                                    line);
++
++  bridge.state = FLASHFORGE_IDLE;
++  try_send_next_queued_command();
++}
++
++void flashforge_loadcell_task(void) {
++  if (bridge.rx_overflow) {
++    bridge.rx_overflow = 0;
++    irq_disable();
++    bridge.rx_head = bridge.rx_tail;
++    irq_enable();
++    if (bridge.state == FLASHFORGE_CMD_SENT) {
++      flashforge_loadcell_response_send("error", bridge.last_cmd_name, 0,
++                                        "RX buffer overflow");
++      bridge.state = FLASHFORGE_IDLE;
++      try_send_next_queued_command();
++    }
++  }
++
++  if (!sched_check_wake(&loadcell_wake))
++    return;
++
++  if (bridge.line_ready) {
++    process_received_line();
++  }
++
++  if (bridge.state == FLASHFORGE_CMD_SENT &&
++      timer_is_before(bridge.cmd_sent_time + FLASHFORGE_CMD_TIMEOUT,
++                      timer_read_time())) {
++    flashforge_loadcell_response_send("timeout", bridge.last_cmd_name, 0, "");
++    bridge.state = FLASHFORGE_IDLE;
++    try_send_next_queued_command();
++  }
++}
++DECL_TASK(flashforge_loadcell_task);
++
++static void enqueue_flashforge_command(const char *cmd_name,
++                                       const char *cmd_data, size_t cmd_len) {
++  irq_disable();
++  uint8_t next = (cmdq_head + 1) % CMD_QUEUE_SIZE;
++  if (next == cmdq_tail) {
++    irq_enable();
++    flashforge_loadcell_response_send("error", cmd_name, 0,
++                                      "MCU command queue overflow");
++    return;
++  }
++  struct queued_cmd *slot = &cmd_queue[cmdq_head];
++  strncpy(slot->cmd_name, cmd_name, sizeof(slot->cmd_name) - 1);
++  slot->cmd_name[sizeof(slot->cmd_name) - 1] = '\0';
++  memcpy(slot->cmd_data, cmd_data, cmd_len);
++  slot->cmd_len = cmd_len;
++  cmdq_head = next;
++  irq_enable();
++}
++
++static void send_flashforge_command(const char *cmd_name, const char *cmd_data,
++                                    size_t cmd_len) {
++  enqueue_flashforge_command(cmd_name, cmd_data, cmd_len);
++  try_send_next_queued_command();
++}
++
++static void send_weight_command(const char *cmd_name, uint32_t weight) {
++  char cmd_data[32];
++  char *p = cmd_data;
++  size_t cmd_name_len = strlen(cmd_name);
++
++  if (cmd_name_len >= sizeof(cmd_data))
++    return;
++  memcpy(p, cmd_name, cmd_name_len);
++  p += cmd_name_len;
++
++  if ((p - cmd_data) + 3 >= sizeof(cmd_data))
++    return;
++  *p++ = ' ';
++  *p++ = 'S';
++
++  char *num_start = p;
++  unsigned long n = weight;
++
++  if (n == 0) {
++    if ((p - cmd_data) + 1 >= sizeof(cmd_data))
++      return;
++    *p++ = '0';
++  } else {
++    char *num_p = p;
++    while (n > 0 && (num_p - cmd_data) < sizeof(cmd_data)) {
++      *num_p++ = (n % 10) + '0';
++      n /= 10;
++    }
++    p = num_p;
++
++    char *start = num_start;
++    char *end = p - 1;
++    while (start < end) {
++      char tmp = *start;
++      *start = *end;
++      *end = tmp;
++      start++;
++      end--;
++    }
++  }
++
++  send_flashforge_command(cmd_name, cmd_data, (p - cmd_data));
++}
++
++// Command H1: Tare
++void command_flashforge_loadcell_h1(uint32_t *args) {
++  send_flashforge_command("H1", CMD_H1, sizeof(CMD_H1) - 1);
++}
++DECL_COMMAND(command_flashforge_loadcell_h1, "flashforge_loadcell_h1");
++
++// Command H2: Calibrate by known weight
++void command_flashforge_loadcell_h2(uint32_t *args) {
++  send_weight_command("H2", args[0]);
++}
++DECL_COMMAND(command_flashforge_loadcell_h2,
++             "flashforge_loadcell_h2 weight=%u");
++
++// Command H3: Save calibration and set weight threshold for Z-Probe pin
++void command_flashforge_loadcell_h3(uint32_t *args) {
++  send_weight_command("H3", args[0]);
++}
++DECL_COMMAND(command_flashforge_loadcell_h3,
++             "flashforge_loadcell_h3 weight=%u");
++
++// Command H7: Get current weight
++void command_flashforge_loadcell_h7(uint32_t *args) {
++  irq_disable();
++  // prevent queue clogging
++  if (cmdq_head != cmdq_tail) {
++    uint8_t last_idx = (cmdq_head - 1 + CMD_QUEUE_SIZE) % CMD_QUEUE_SIZE;
++    if (strcmp(cmd_queue[last_idx].cmd_name, "H7") == 0) {
++      irq_enable();
++      return;
++    }
++  }
++  irq_enable();
++
++  send_flashforge_command("H7", CMD_H7, sizeof(CMD_H7) - 1);
++}
++DECL_COMMAND(command_flashforge_loadcell_h7, "flashforge_loadcell_h7");
++
++void command_flashforge_loadcell_test_cmd(uint32_t *args) {
++  uint32_t length = args[0];
++  char *cmd_str = (char *)command_decode_ptr(args[1]);
++  send_flashforge_command("TEST", cmd_str, length);
++}
++DECL_COMMAND(command_flashforge_loadcell_test_cmd,
++             "flashforge_loadcell_test_cmd cmd=%*s");
++
++void flashforge_loadcell_init(void) {
++  memset(&bridge, 0, sizeof(bridge));
++  bridge.state = FLASHFORGE_IDLE;
++
++  enable_pclock((uint32_t)UARTx);
++  gpio_clock_enable(GPIOC);
++  gpio_clock_enable(GPIOD);
++
++  // PC12 (TX) - AF output push-pull
++  GPIOC->CRH &= ~(0xF << 16);
++  GPIOC->CRH |= (0x9 << 16); // 1001 = AF PP, 10MHz
++
++  // PD2 (RX) - Floating input
++  GPIOD->CRL &= ~(0xF << 8);
++  GPIOD->CRL |= (0x4 << 8); // 0100 = Floating input
++
++  UARTx->CR1 = 0;
++  UARTx->CR2 = 0;
++  UARTx->CR3 = 0;
++  uint32_t pclk = get_pclock_frequency((uint32_t)UARTx);
++  UARTx->BRR = DIV_ROUND_CLOSEST(pclk, BAUDRATE);
++
++  UARTx->CR1 = USART_CR1_UE | USART_CR1_TE | USART_CR1_RE | USART_CR1_RXNEIE;
++
++  armcm_enable_irq(LOADCELL_UARTx_IRQHandler, UARTx_IRQn, 1);
++}
++DECL_INIT(flashforge_loadcell_init);
++
++void flashforge_loadcell_shutdown(void) { UARTx->CR1 &= ~USART_CR1_UE; }
++DECL_SHUTDOWN(flashforge_loadcell_shutdown);
+diff --git a/src/stm32/flashforge_tvoc.c b/src/stm32/flashforge_tvoc.c
+new file mode 100644
+index 00000000..2176d28f
+--- /dev/null
++++ b/src/stm32/flashforge_tvoc.c
+@@ -0,0 +1,203 @@
++#include "autoconf.h"         // Main Klipper configuration
++#include "board/armcm_boot.h" // MCU specific boot functions
++#include "board/irq.h"        // Interrupt handling
++#include "board/misc.h"       // Misc utilities like enable_pclock
++#include "command.h"  // Klipper command declarations (DECL_COMMAND, etc.)
++#include "internal.h" // Klipper internals
++#include "sched.h"    // Klipper scheduler
++#include <stdint.h>   // Standard integer types
++#include <string.h>   // String functions (memset, strncpy, strstr)
++
++#define UARTx UART4
++#define UARTx_IRQn UART4_IRQn
++
++#define BAUDRATE 9600U
++#define RXBUF_SIZE 128
++#define TVOC_PACKET_SIZE 9
++
++#define TVOC_HEADER_1 0xFF
++#define TVOC_HEADER_2 0x18
++
++struct tvoc_readings {
++  uint16_t co2_ppm;
++  uint16_t tvoc_ugm3;
++  uint16_t hcho_ugm3;
++};
++
++struct tvoc_state {
++  uint8_t rxbuf[RXBUF_SIZE];
++  volatile uint16_t rx_head, rx_tail;
++
++  volatile uint8_t rx_overflow;
++
++  struct tvoc_readings last_readings;
++};
++
++static struct tvoc_state tvoc;
++static struct task_wake tvoc_wake;
++
++// Calculate checksum for TVOC packet
++static uint8_t calculate_tvoc_checksum(uint8_t *packet) {
++  uint8_t sum = 0;
++  // Sum bytes 1-7 (skip byte 0 which is 0xFF)
++  for (int i = 1; i < 8; i++) {
++    sum += packet[i];
++  }
++  // Invert all bits and add 1
++  return (~sum) + 1;
++}
++
++// Validate and parse TVOC packet
++static int parse_tvoc_packet(uint8_t *packet, struct tvoc_readings *readings) {
++  // Check header
++  if (packet[0] != TVOC_HEADER_1 || packet[1] != TVOC_HEADER_2) {
++    return -1;
++  }
++
++  // Verify checksum
++  uint8_t calculated_checksum = calculate_tvoc_checksum(packet);
++  if (packet[8] != calculated_checksum) {
++    return 0;
++  }
++
++  readings->co2_ppm = (packet[2] << 8) | packet[3];           // Bytes 2-3: CO2
++  readings->tvoc_ugm3 = (packet[4] << 8) | packet[5];        // Bytes 4-5: TVOC
++  readings->hcho_ugm3 = (packet[6] << 8) | packet[7];        // Bytes 6-7: CH₂O
++
++  return 1;
++}
++
++static void flashforge_tvoc_response_send(struct tvoc_readings *readings, const char *status) {
++  sendf("flashforge_tvoc_response co2=%u tvoc=%u hcho=%u status=%s",
++        readings->co2_ppm, readings->tvoc_ugm3, readings->hcho_ugm3, status);
++}
++
++static void process_tvoc_packet(void) {
++  irq_disable();
++  uint16_t head = tvoc.rx_head;
++  uint16_t tail = tvoc.rx_tail;
++  irq_enable();
++
++  while ((head - tail + RXBUF_SIZE) % RXBUF_SIZE >= TVOC_PACKET_SIZE) {
++    uint8_t packet[TVOC_PACKET_SIZE];
++
++    uint16_t search_pos = tail;
++    int found_header = 0;
++
++    while (search_pos != head) {
++      if (tvoc.rxbuf[search_pos] == TVOC_HEADER_1) {
++        uint16_t next_pos = (search_pos + 1) % RXBUF_SIZE;
++        if (next_pos != head && tvoc.rxbuf[next_pos] == TVOC_HEADER_2) {
++          // Found header, check if we have enough bytes for full packet
++          uint16_t remaining = (head - search_pos + RXBUF_SIZE) % RXBUF_SIZE;
++          if (remaining >= TVOC_PACKET_SIZE) {
++            // Extract packet
++            for (int i = 0; i < TVOC_PACKET_SIZE; i++) {
++              packet[i] = tvoc.rxbuf[(search_pos + i) % RXBUF_SIZE];
++            }
++            found_header = 1;
++            tail = (search_pos + TVOC_PACKET_SIZE) % RXBUF_SIZE;
++            break;
++          }
++        }
++      }
++      search_pos = (search_pos + 1) % RXBUF_SIZE;
++    }
++
++    if (!found_header) {
++      if (tail != head) {
++        tail = (tail + 1) % RXBUF_SIZE;
++      } else {
++        break;
++      }
++      continue;
++    }
++
++    struct tvoc_readings readings;
++    int status = parse_tvoc_packet(packet, &readings);
++
++    if (status == 1) {
++      tvoc.last_readings = readings;
++      flashforge_tvoc_response_send(&readings, "ok");
++    } else if (status == 0) {
++      flashforge_tvoc_response_send(&tvoc.last_readings, "checksum_error");
++    } else if (status == -1) {
++      flashforge_tvoc_response_send(&tvoc.last_readings, "header_error");
++    }
++
++    irq_disable();
++    tvoc.rx_tail = tail;
++    irq_enable();
++  }
++}
++
++void TVOC_UARTx_IRQHandler(void) {
++  uint32_t sr = UARTx->SR;
++
++  if (sr & (USART_SR_ORE | USART_SR_NE | USART_SR_FE | USART_SR_PE)) {
++    if (sr & USART_SR_ORE) {
++      (void)UARTx->DR;
++    }
++    UARTx->SR &= ~(USART_SR_NE | USART_SR_FE | USART_SR_PE);
++  }
++
++  if (sr & USART_SR_RXNE) {
++    uint8_t data = UARTx->DR;
++    uint16_t next = (tvoc.rx_head + 1) % RXBUF_SIZE;
++
++    if (next != tvoc.rx_tail) {
++      tvoc.rxbuf[tvoc.rx_head] = data;
++      tvoc.rx_head = next;
++      sched_wake_task(&tvoc_wake);
++    } else {
++      tvoc.rx_overflow = 1;
++      sched_wake_task(&tvoc_wake);
++    }
++  }
++}
++
++void flashforge_tvoc_task(void) {
++  if (tvoc.rx_overflow) {
++    tvoc.rx_overflow = 0;
++    irq_disable();
++    tvoc.rx_head = tvoc.rx_tail;
++    irq_enable();
++    flashforge_tvoc_response_send(&tvoc.last_readings, "rx_overflow");
++  }
++
++  if (!sched_check_wake(&tvoc_wake))
++    return;
++
++  process_tvoc_packet();
++}
++DECL_TASK(flashforge_tvoc_task);
++
++void flashforge_tvoc_init(void) {
++  memset(&tvoc, 0, sizeof(tvoc));
++
++  enable_pclock((uint32_t)UARTx);
++
++  gpio_clock_enable(GPIOC);
++
++  // PC11 (RX) - Floating input
++  GPIOC->CRH &= ~(0xF << 12);
++  GPIOC->CRH |= (0x4 << 12); // 0100 = Floating input
++
++  UARTx->CR1 = 0;
++  UARTx->CR2 = 0;
++  UARTx->CR3 = 0;
++
++  uint32_t pclk = get_pclock_frequency((uint32_t)UARTx);
++  UARTx->BRR = DIV_ROUND_CLOSEST(pclk, BAUDRATE);
++
++  // We don't need TX for this sensor, only RX
++  UARTx->CR1 = USART_CR1_UE | USART_CR1_RE | USART_CR1_RXNEIE;
++
++  armcm_enable_irq(TVOC_UARTx_IRQHandler, UARTx_IRQn, 1);
++}
++DECL_INIT(flashforge_tvoc_init);
++
++void flashforge_tvoc_shutdown(void) {
++  UARTx->CR1 &= ~USART_CR1_UE;
++}
++DECL_SHUTDOWN(flashforge_tvoc_shutdown);
+diff --git a/src/stm32/stm32f1.c b/src/stm32/stm32f1.c
+index d21cb053..dad9a8fb 100644
+--- a/src/stm32/stm32f1.c
++++ b/src/stm32/stm32f1.c
+@@ -344,6 +344,9 @@ bootloader_request(void)
+         usb_hid_bootloader();
+     else if (CONFIG_STM32_FLASH_START_2000)
+         usb_stm32duino_bootloader();
++    else if (CONFIG_FLASHFORGE_EBOARD_BOOTLOADER)
++        // A plain reset enters the factory AD5M toolhead bootloader.
++        NVIC_SystemReset();
+ }
+ 
+ 

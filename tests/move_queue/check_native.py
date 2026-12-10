@@ -147,7 +147,7 @@ max_accel: 1000
 [manual_stepper queue_probe]
 step_pin: gpio1
 dir_pin: gpio2
-microsteps: 16
+microsteps: 1
 rotation_distance: 40
 velocity: 80
 accel: 1000
@@ -189,8 +189,10 @@ accel: 1000
                 assert time.monotonic() < deadline, "Klippy did not become ready"
                 time.sleep(.1)
             before = status()
+            # Use widely spaced pulses so the native Linux timer can run
+            # the test without real-time scheduling privileges.
             ask("gcode/script", {"script": "MANUAL_STEPPER STEPPER=queue_probe"
-                                         " MOVE=80 SPEED=80 ACCEL=1000\nM400"})
+                                         " MOVE=8 SPEED=8 ACCEL=0\nM400"})
             deadline = time.monotonic() + 5
             while True:
                 after = status()

@@ -1,0 +1,333 @@
+From 9ed95fb049596a39b67829310198bd3195859d99 Mon Sep 17 00:00:00 2001
+From: Codex <codex@localhost>
+Date: Thu, 10 Dec 2026 07:52:46 -0800
+Subject: [PATCH 2/2] Carry move slot release reporting forward to Klipper 0.14
+
+---
+ klippy/chelper/__init__.py      |  2 ++
+ klippy/chelper/msgblock.h       |  1 +
+ klippy/chelper/stepcompress.c   |  1 +
+ klippy/chelper/steppersync.c    | 22 +++++++++++-
+ klippy/chelper/steppersync.h    |  4 +++
+ klippy/extras/motion_queuing.py |  8 +++++
+ klippy/mcu.py                   | 59 ++++++++++++++++++++++++++++++++-
+ src/basecmd.c                   | 59 +++++++++++++++++++++++++++++++++
+ 8 files changed, 154 insertions(+), 2 deletions(-)
+
+diff --git a/klippy/chelper/__init__.py b/klippy/chelper/__init__.py
+index 1f0c6c42..9aa4202e 100644
+--- a/klippy/chelper/__init__.py
++++ b/klippy/chelper/__init__.py
+@@ -66,6 +66,8 @@ defs_steppersync = """
+         , struct serialqueue *sq, int move_num);
+     void steppersync_set_time(struct steppersync *ss
+         , double time_offset, double mcu_freq);
++    void steppersync_queue_estimate(struct steppersync *ss, uint64_t clock
++        , uint32_t *commands, uint32_t *insertions, int *pending);
+     struct steppersyncmgr *steppersyncmgr_alloc(void);
+     void steppersyncmgr_free(struct steppersyncmgr *ssm);
+     struct steppersync *steppersyncmgr_alloc_steppersync(
+diff --git a/klippy/chelper/msgblock.h b/klippy/chelper/msgblock.h
+index f5a36d99..02ee40ed 100644
+--- a/klippy/chelper/msgblock.h
++++ b/klippy/chelper/msgblock.h
+@@ -20,6 +20,7 @@
+ struct queue_message {
+     int len;
+     uint8_t msg[MESSAGE_MAX];
++    uint8_t uses_move_queue;
+     union {
+         // Filled when on a command queue
+         struct {
+diff --git a/klippy/chelper/stepcompress.c b/klippy/chelper/stepcompress.c
+index 1d0d1094..d450dcf2 100644
+--- a/klippy/chelper/stepcompress.c
++++ b/klippy/chelper/stepcompress.c
+@@ -359,6 +359,7 @@ add_move(struct stepcompress *sc, struct step_move *move)
+         sc->queue_step_msgtag, sc->oid, interval32, move->count, move->add
+     };
+     struct queue_message *qm = message_alloc_and_encode(msg, 5);
++    qm->uses_move_queue = 1;
+     qm->min_clock = qm->req_clock = sc->last_step_clock;
+     if (move->count == 1 && first_clock >= sc->last_step_clock + CLOCK_DIFF_MAX)
+         qm->req_clock = first_clock;
+diff --git a/klippy/chelper/steppersync.c b/klippy/chelper/steppersync.c
+index 91bbd343..fe179636 100644
+--- a/klippy/chelper/steppersync.c
++++ b/klippy/chelper/steppersync.c
+@@ -74,6 +74,7 @@ syncemitter_queue_msg(struct syncemitter *se, uint64_t req_clock
+                       , uint32_t *data, int len)
+ {
+     struct queue_message *qm = message_alloc_and_encode(data, len);
++    qm->uses_move_queue = 1;
+     qm->min_clock = qm->req_clock = req_clock;
+     list_add_tail(&qm->node, &se->msg_queue);
+ }
+@@ -228,6 +229,7 @@ struct steppersync {
+     // Storage for list of pending move clocks
+     uint64_t *move_clocks;
+     int num_move_clocks;
++    uint32_t move_commands, heap_insertions;
+ };
+ 
+ // Allocate a new syncemitter instance
+@@ -255,6 +257,7 @@ steppersync_setup_movequeue(struct steppersync *ss, struct serialqueue *sq
+     ss->move_clocks = malloc(sizeof(*ss->move_clocks)*move_num);
+     memset(ss->move_clocks, 0, sizeof(*ss->move_clocks)*move_num);
+     ss->num_move_clocks = move_num;
++    ss->move_commands = ss->heap_insertions = 0;
+ }
+ 
+ // Set the conversion rate of 'print_time' to mcu clock
+@@ -295,6 +298,20 @@ heap_replace(struct steppersync *ss, uint64_t req_clock)
+     }
+ }
+ 
++// Compare the legacy heap to a timestamped firmware snapshot.
++void __visible
++steppersync_queue_estimate(struct steppersync *ss, uint64_t clock
++                            , uint32_t *commands, uint32_t *insertions
++                            , int *pending)
++{
++    int count = 0;
++    for (int i = 0; i < ss->num_move_clocks; i++)
++        count += ss->move_clocks[i] > clock;
++    *commands = ss->move_commands;
++    *insertions = ss->heap_insertions;
++    *pending = count;
++}
++
+ // Find and transmit any scheduled steps prior to the given 'move_clock'
+ static void
+ steppersync_flush(struct steppersync *ss, uint64_t move_clock)
+@@ -321,11 +338,14 @@ steppersync_flush(struct steppersync *ss, uint64_t move_clock)
+             break;
+ 
+         uint64_t next_avail = ss->move_clocks[0];
+-        if (qm->min_clock)
++        ss->move_commands += qm->uses_move_queue;
++        if (qm->min_clock) {
+             // The qm->min_clock field is overloaded to indicate that
+             // the command uses the 'move queue' and to store the time
+             // that move queue item becomes available.
+             heap_replace(ss, qm->min_clock);
++            ss->heap_insertions++;
++        }
+         // Reset the min_clock to its normal meaning (minimum transmit time)
+         qm->min_clock = next_avail;
+ 
+diff --git a/klippy/chelper/steppersync.h b/klippy/chelper/steppersync.h
+index 8c870187..c200c5cc 100644
+--- a/klippy/chelper/steppersync.h
++++ b/klippy/chelper/steppersync.h
+@@ -20,6 +20,10 @@ void steppersync_setup_movequeue(struct steppersync *ss, struct serialqueue *sq
+ void steppersync_set_time(struct steppersync *ss, double time_offset
+                           , double mcu_freq);
+ 
++void steppersync_queue_estimate(struct steppersync *ss, uint64_t clock
++                                 , uint32_t *commands, uint32_t *insertions
++                                 , int *pending);
++
+ struct steppersyncmgr *steppersyncmgr_alloc(void);
+ void steppersyncmgr_free(struct steppersyncmgr *ssm);
+ struct serialqueue;
+diff --git a/klippy/extras/motion_queuing.py b/klippy/extras/motion_queuing.py
+index 07a6d63e..60ed2ca8 100644
+--- a/klippy/extras/motion_queuing.py
++++ b/klippy/extras/motion_queuing.py
+@@ -97,6 +97,14 @@ class PrinterMotionQueuing:
+         ffi_lib.steppersync_setup_movequeue(ss, serialqueue, move_count)
+         mcu_freq = float(mcu.seconds_to_clock(1.))
+         ffi_lib.steppersync_set_time(ss, 0., mcu_freq)
++    def get_movequeue_estimate(self, mcu, clock):
++        ss = self._lookup_steppersync(mcu)
++        ffi_main, ffi_lib = chelper.get_ffi()
++        counts = ffi_main.new('uint32_t[2]')
++        pending = ffi_main.new('int *')
++        ffi_lib.steppersync_queue_estimate(
++            ss, clock, counts, counts + 1, pending)
++        return counts[0], counts[1], pending[0]
+     def stats(self, eventtime):
+         # Globally calibrate mcu clocks (and step generation clocks)
+         sync_time = self.last_step_gen_time
+diff --git a/klippy/mcu.py b/klippy/mcu.py
+index 34551925..f30056cd 100644
+--- a/klippy/mcu.py
++++ b/klippy/mcu.py
+@@ -937,8 +937,14 @@ class MCUStatsHelper:
+         self._mcu_tick_avg = 0.
+         self._mcu_tick_stddev = 0.
+         self._mcu_tick_awake = 0.
++        self._move_report_batch = config.getint('move_queue_report_batch', 0,
++                                                minval=0, maxval=64)
++        self._move_report_timer = None
++        self._move_report_sample = None
++        self._last_move_report = None
+         # Register handlers
+         printer.register_event_handler("klippy:ready", self._ready)
++        printer.register_event_handler("klippy:disconnect", self._disconnect)
+         printer.register_event_handler("klippy:mcu_identify",
+                                        self._mcu_identify)
+     def _handle_mcu_stats(self, params):
+@@ -977,6 +983,57 @@ class MCUStatsHelper:
+             msg = ("MCU '%s' configured for %dMhz but running at %dMhz!"
+                     % (self._name, mcu_freq_mhz, calc_freq_mhz))
+             pconfig.runtime_warning(msg)
++        self._start_move_queue_monitor()
++    def _start_move_queue_monitor(self):
++        if not self._move_report_batch:
++            return
++        if not self._mcu.get_constants().get('MOVE_QUEUE_REPORTS'):
++            self._printer.lookup_object('configfile').runtime_warning(
++                "MCU '%s' does not support move queue reports" % self._name)
++            return
++        self._serial.register_response(self._handle_move_queue_report,
++                                       'move_queue_status')
++        self._move_report_query = self._mcu.lookup_command('get_move_queue')
++        self._mcu.lookup_command('set_move_queue_reports batch=%c').send(
++            [self._move_report_batch])
++        self._move_report_timer = self._reactor.register_timer(
++            self._poll_move_queue, self._reactor.NOW)
++    def _handle_move_queue_report(self, params):
++        # The serial receive thread hands off the latest snapshot.
++        self._move_report_sample = params
++    def _poll_move_queue(self, eventtime):
++        sample = self._move_report_sample
++        if sample is not None and sample is not self._last_move_report:
++            clock = max(0, self._mcu.clock32_to_clock64(sample['clock']))
++            motion_queuing = self._printer.lookup_object('motion_queuing')
++            commands, insertions, pending = motion_queuing.get_movequeue_estimate(
++                self._mcu, clock)
++            fields = ('epoch', 'freed', 'used', 'peak', 'capacity')
++            report = {key: sample[key] for key in ('clock',) + fields}
++            report.update(host_move_commands=commands,
++                          host_heap_insertions=insertions,
++                          host_heap_pending=pending)
++            if (self._last_move_report is None
++                or any(sample[key] != self._last_move_report[key]
++                       for key in fields)):
++                logging.info(
++                    "MCU '%s' move queue: epoch=%d clock=%d freed=%d "
++                    "used=%d peak=%d capacity=%d host_move_commands=%d "
++                    "host_heap_insertions=%d host_heap_pending=%d",
++                    self._name, report['epoch'], clock, report['freed'],
++                    report['used'], report['peak'], report['capacity'],
++                    commands, insertions, pending)
++            self._get_status_info['move_queue'] = report
++            self._last_move_report = sample
++        if self._printer.is_shutdown():
++            return self._reactor.NEVER
++        # Recover a lost report or a remainder smaller than the batch.
++        self._move_report_query.send()
++        return eventtime + 1.
++    def _disconnect(self):
++        if self._move_report_timer is not None:
++            self._reactor.unregister_timer(self._move_report_timer)
++            self._move_report_timer = None
+     def get_status(self, eventtime=None):
+         return dict(self._get_status_info)
+     def stats(self, eventtime):
+@@ -1169,7 +1226,7 @@ class MCU:
+         self._conn_helper = MCUConnectHelper(config, self, clocksync)
+         self._serial = self._conn_helper.get_serial()
+         self._config_helper = MCUConfigHelper(self, self._conn_helper)
+-        self._stats_helper = MCUStatsHelper(self, self._conn_helper)
++        self._stats_helper = MCUStatsHelper(config, self._conn_helper)
+         printer.load_object(config, "error_mcu")
+         # Alter time reporting when debugging
+         if self.is_fileoutput():
+diff --git a/src/basecmd.c b/src/basecmd.c
+index d6d6e846..b1b269dc 100644
+--- a/src/basecmd.c
++++ b/src/basecmd.c
+@@ -62,6 +62,12 @@ static struct move_node *move_free_list;
+ static void *move_list;
+ static uint16_t move_count;
+ static uint8_t move_item_size;
++static uint16_t move_used, move_peak;
++static uint32_t move_epoch, move_freed, move_reported;
++static uint8_t move_report_batch;
++static struct task_wake move_report_wake;
++
++DECL_CONSTANT("MOVE_QUEUE_REPORTS", 1);
+ 
+ // Is the config and move queue finalized?
+ static int
+@@ -78,6 +84,11 @@ move_free(void *m)
+     struct move_node *mf = m;
+     mf->next = move_free_list;
+     move_free_list = mf;
++    move_used--;
++    move_freed++;
++    if (move_report_batch
++        && move_freed - move_reported == move_report_batch)
++        sched_wake_task(&move_report_wake);
+ }
+ 
+ // Allocate runtime storage
+@@ -89,10 +100,54 @@ move_alloc(void)
+     if (!mf)
+         shutdown("Move queue overflow");
+     move_free_list = mf->next;
++    move_used++;
++    if (move_used > move_peak)
++        move_peak = move_used;
+     irq_restore(flag);
+     return mf;
+ }
+ 
++// Snapshot in one critical section. Never send from a stepper interrupt.
++static void
++send_move_queue_status(void)
++{
++    irqstatus_t flag = irq_save();
++    uint32_t clock = timer_read_time(), epoch = move_epoch, freed = move_freed;
++    uint16_t used = move_used, peak = move_peak, capacity = move_count;
++    move_reported = freed;
++    irq_restore(flag);
++    sendf("move_queue_status epoch=%u clock=%u freed=%u"
++          " used=%hu peak=%hu capacity=%hu",
++          epoch, clock, freed, used, peak, capacity);
++}
++
++void
++move_queue_report_task(void)
++{
++    if (sched_check_wake(&move_report_wake) && move_report_batch)
++        send_move_queue_status();
++}
++DECL_TASK(move_queue_report_task);
++
++void
++command_get_move_queue(uint32_t *args)
++{
++    send_move_queue_status();
++}
++DECL_COMMAND_FLAGS(command_get_move_queue, HF_IN_SHUTDOWN, "get_move_queue");
++
++void
++command_set_move_queue_reports(uint32_t *args)
++{
++    irqstatus_t flag = irq_save();
++    move_report_batch = args[0];
++    move_reported = move_freed;
++    irq_restore(flag);
++    if (move_report_batch)
++        send_move_queue_status();
++}
++DECL_COMMAND(command_set_move_queue_reports, "set_move_queue_reports batch=%c");
++
+ // Check if a move_queue is empty
+ int
+ move_queue_empty(struct move_queue_head *mh)
+@@ -152,6 +207,10 @@ move_queue_setup(struct move_queue_head *mh, int size)
+ void
+ move_reset(void)
+ {
++    move_epoch++;
++    move_used = move_peak = 0;
++    move_freed = move_reported = 0;
++    move_report_batch = 0;
+     if (!move_count)
+         return;
+     // Add everything in move_list to the free list.
