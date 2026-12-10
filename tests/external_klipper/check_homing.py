@@ -11,6 +11,8 @@ import sys
 import tempfile
 import time
 
+from paced_uart import paced_uart
+
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "move_queue"))
 from check_native import running, wait_for_path
 
@@ -165,11 +167,38 @@ def home_axis(api, klippy, gpio, logfile, axis, pin, pause_host=False,
     assert abs(position["position"][pin] - 110.) < .2, position
 
 
+def check_paced_motion(api):
+    def queue_status():
+        reply = api.ask("objects/query", {"objects": {"mcu": ["move_queue"]}})
+        return reply["result"]["status"]["mcu"]["move_queue"]
+
+    before = queue_status()
+    moves = ["G1 X-.2 Y-.2 F300", "G1 X.2 Y.2"] * 32
+    script = "\n".join(["G91", "M204 S100", *moves, "M400"])
+    result = api.ask("gcode/script", {"script": script})
+    assert "error" not in result, result
+    deadline = time.monotonic() + 3
+    while True:
+        after = queue_status()
+        generated = after["host_move_commands"] - before["host_move_commands"]
+        released = after["freed"] - before["freed"]
+        if generated >= len(moves) and released >= len(moves):
+            break
+        assert time.monotonic() < deadline, after
+        time.sleep(.02)
+    position = api.position()["position"]
+    assert all(abs(value - 109.5) < .2 for value in position[:2]), position
+    print(f"Paced UART motion reported {generated} host commands and "
+          f"{released} released MCU slots", flush=True)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("klipper_source", type=Path)
     parser.add_argument("--production-speed", action="store_true",
                         help="Use the 5M's 25 and 2.5 mm/s homing speeds")
+    parser.add_argument("--paced-uart", action="store_true",
+                        help="Use the production serial path through 230400-baud PTYs")
     args = parser.parse_args()
     klipper = args.klipper_source.resolve()
     firmware = str(klipper / "out-linux/klipper.elf")
@@ -202,11 +231,18 @@ def main():
         gpio[0] = gpio[1] = 1
         wait_for_path(main_tty)
         wait_for_path(head_tty)
+        if args.paced_uart:
+            main_uart = stack.enter_context(paced_uart(main_tty, 230400))
+            head_uart = stack.enter_context(paced_uart(head_tty, 230400))
+            transport_args = []
+        else:
+            main_uart, head_uart = str(main_tty), str(head_tty)
+            transport_args = ["--test-pipe"]
         bridge = stack.enter_context(running([
             sys.executable, str(klipper / "klippy/ad5m_bridge.py"),
-            "--bind", "127.0.0.1", "--host", "127.0.0.1", "--test-pipe",
-            "--uart", str(main_tty), str(main_port),
-            "--uart", str(head_tty), str(head_port),
+            "--bind", "127.0.0.1", "--host", "127.0.0.1", *transport_args,
+            "--uart", main_uart, str(main_port),
+            "--uart", head_uart, str(head_port),
             "--home-port", str(home_port),
         ], bridge_log))
         wait_log(bridge_log, "Local homing listening")
@@ -223,6 +259,14 @@ def main():
         while api.ask("info")["result"]["state"] != "ready":
             assert time.monotonic() < deadline, (work / "klippy.log").read_text()
             time.sleep(.05)
+        if args.paced_uart:
+            status = api.ask("objects/query", {"objects": {
+                "mcu": ["mcu_constants"], "mcu eboard": ["mcu_constants"],
+            }})["result"]["status"]
+            for name, mcu_status in status.items():
+                constants = mcu_status["mcu_constants"]
+                assert constants.get("SERIAL_BAUD") == 230400, (name, constants)
+                assert constants.get("RECEIVE_WINDOW") == 192, (name, constants)
 
         home_axis(api, klippy, gpio, bridge_log, "X", 0, pause_host=True)
         result = api.ask("gcode/script", {
@@ -246,6 +290,9 @@ def main():
               flush=True)
         print("Both timed outputs kept receiving updates through local Y homing",
               flush=True)
+        if args.paced_uart:
+            check_paced_motion(api)
+            check_outputs()
 
         # Leave the X endstop asserted across all stages of the next request.
         result = api.ask("gcode/script", {"script": "G28 X"})

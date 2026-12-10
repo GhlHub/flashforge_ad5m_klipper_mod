@@ -152,6 +152,20 @@ Use `--production-speed` to exercise the 5M's 25 and 2.5 mm/s profile. A
 Linux simulator without real-time scheduling can trip the stepper timing
 limit at those rates.
 
+For a test through the bridge's production serial-port path, rebuild the
+simulated MCUs with the 5M UART baud rate and receive window advertised.
+The test inserts a paced PTY in each direction, runs the homing sequence,
+and checks slot reporting during a sequence of short direction changes.
+
+```sh
+cp tests/move_queue/test_gpio.c "$workspace/klipper/src/linux/gpio.c"
+printf '\nDECL_CONSTANT("SERIAL_BAUD", 230400);\nDECL_CONSTANT("RECEIVE_WINDOW", 192);\n' \
+    >> "$workspace/klipper/src/linux/gpio.c"
+make -C "$workspace/klipper" OUT=out-linux/ KCONFIG_CONFIG="$workspace/linux.config"
+"$workspace/venv/bin/python" tests/external_klipper/check_homing.py \
+    "$workspace/klipper" --paced-uart
+```
+
 The same homing test has also passed with the cross-built bridge and
 Buildroot's ARM Python and libraries under Cortex-A7 QEMU user emulation.
 Physical UART timing and homing repeatability still need measurement on
