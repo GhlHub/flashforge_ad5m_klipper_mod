@@ -1,0 +1,415 @@
+From 35fecaadeede2b41e0118601d36f680ad6914358 Mon Sep 17 00:00:00 2001
+From: Codex <codex@localhost>
+Date: Thu, 10 Dec 2026 07:58:21 -0800
+Subject: [PATCH] Terminate bridged MCU UART sessions on the Allwinner
+
+---
+ klippy/ad5m_bridge.py | 260 ++++++++++++++++++++++++++++++++++++++++++
+ klippy/mcu.py         |   9 +-
+ klippy/serialhdl.py   |  58 +++++++++-
+ 3 files changed, 322 insertions(+), 5 deletions(-)
+ create mode 100644 klippy/ad5m_bridge.py
+
+diff --git a/klippy/ad5m_bridge.py b/klippy/ad5m_bridge.py
+new file mode 100644
+index 00000000..7f551bb6
+--- /dev/null
++++ b/klippy/ad5m_bridge.py
+@@ -0,0 +1,260 @@
++# This file may be distributed under the terms of the GNU GPLv3 license.
++"""Ethernet transport for the AD5M Allwinner's MCU UARTs."""
++import argparse
++import logging
++import socket
++
++import msgproto
++import reactor
++import serialhdl
++
++ACK_TIMEOUT = 2.
++LEASE_TIMEOUT = 5.
++BRIDGE_NOTIFY = 1 << 63
++MAX_REPLY_BYTES = 8192
++
++
++class BridgeSerial(serialhdl.SerialReader):
++    def handle_default(self, params):
++        # Normal printer responses are consumed by the remote Klippy.
++        pass
++
++
++def frame(sequence, payload=b''):
++    header = bytes((msgproto.MESSAGE_MIN + len(payload),
++                    msgproto.MESSAGE_DEST | sequence))
++    data = header + payload
++    return data + bytes(msgproto.crc16_ccitt(data)) + bytes((msgproto.MESSAGE_SYNC,))
++
++
++class UARTLink:
++    def __init__(self, loop, serial, bind_address, port, host, fault):
++        self.loop = loop
++        self.serial = serial
++        self.host = host
++        self.fault = fault
++        self.listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
++        self.listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
++        self.listener.bind((bind_address, port))
++        self.listener.listen(1)
++        self.listener.setblocking(False)
++        self.listener_handler = loop.register_fd(self.listener.fileno(),
++                                                  self.accept)
++        self.serial.raw_observer = self.observe_wire
++        self.peer = None
++        self.peer_handler = None
++        self.input = bytearray()
++        self.output = bytearray()
++        self.replies = bytearray()
++        self.sequence = 1
++        self.pending = None
++        self.last_committed = None
++        self.last_receive = self.last_send = 0.
++        self.timer = loop.register_timer(self.check_link, loop.monotonic() + 1.)
++        logging.info("Listening on %s port %d for %s", bind_address, port, host)
++
++    def accept(self, eventtime):
++        try:
++            conn, addr = self.listener.accept()
++        except BlockingIOError:
++            return
++        if addr[0] != self.host or self.peer is not None:
++            conn.close()
++            return
++        conn.setblocking(False)
++        conn.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
++        self.peer = conn
++        self.last_receive = eventtime
++        self.peer_handler = self.loop.register_fd(conn.fileno(), self.read,
++                                                  self.write)
++        logging.info("%s connected", self.serial.mcu_name)
++
++    def check_link(self, eventtime):
++        if self.peer is None:
++            return eventtime + .25
++        if self.pending is not None and eventtime >= self.last_send + ACK_TIMEOUT:
++            self.fault("MCU did not acknowledge a forwarded frame")
++        elif eventtime >= self.last_receive + LEASE_TIMEOUT:
++            self.fault("Klippy stopped communicating with the bridge")
++        return eventtime + .25
++
++    def read(self, eventtime):
++        if self.peer is None:
++            return
++        try:
++            data = self.peer.recv(4096)
++        except BlockingIOError:
++            return
++        except OSError as exc:
++            self.fault("Ethernet read failed: %s" % exc)
++            return
++        if not data:
++            self.fault("Klippy disconnected")
++            return
++        self.input.extend(data)
++        parser = self.serial.get_msgparser()
++        while self.input:
++            if self.input[0] == msgproto.MESSAGE_SYNC:
++                # The host prefixes retransmissions with a sync byte.
++                del self.input[0]
++                continue
++            size = parser.check_packet(self.input)
++            if not size:
++                return
++            if size < 0:
++                self.fault("Invalid Klipper frame on Ethernet")
++                return
++            seq = self.input[msgproto.MESSAGE_POS_SEQ] & msgproto.MESSAGE_SEQ_MASK
++            payload = bytes(self.input[msgproto.MESSAGE_HEADER_SIZE:
++                                       size-msgproto.MESSAGE_TRAILER_SIZE])
++            del self.input[:size]
++            self.last_receive = eventtime
++            if seq == self.sequence and payload:
++                if self.pending is None:
++                    self.pending = payload
++                    self.last_send = eventtime
++                    self.serial.ffi_lib.serialqueue_send(
++                        self.serial.get_serialqueue(),
++                        self.serial.get_default_command_queue(),
++                        payload, len(payload), 0, 0, BRIDGE_NOTIFY)
++                    continue
++                if payload == self.pending:
++                    continue
++            elif (seq == ((self.sequence - 1) & msgproto.MESSAGE_SEQ_MASK)
++                  and self.last_committed is not None
++                  and payload == self.last_committed):
++                self.send(frame(self.sequence))
++                continue
++            self.fault("Unexpected Klippy frame sequence")
++            return
++
++    def observe_wire(self, packet, notify_id):
++        if notify_id and notify_id != BRIDGE_NOTIFY:
++            return False
++        self.loop.register_async_callback(
++            lambda _: self.receive_wire(packet, notify_id))
++        return bool(notify_id)
++
++    def receive_wire(self, packet, notify_id):
++        if self.peer is None:
++            return
++        if notify_id:
++            if self.pending is None:
++                self.fault("Unexpected physical MCU acknowledgment")
++                return
++            self.sequence = (self.sequence + 1) & msgproto.MESSAGE_SEQ_MASK
++            self.last_committed, self.pending = self.pending, None
++            self.send(self.replies + frame(self.sequence))
++            self.replies.clear()
++            return
++        payload = packet[msgproto.MESSAGE_HEADER_SIZE:-msgproto.MESSAGE_TRAILER_SIZE]
++        if self.pending is None:
++            self.send(frame(self.sequence, payload))
++            return
++        # Klipper emits command responses before sending the corresponding
++        # wire ACK. Associate them with the logical frame it committed.
++        self.replies.extend(frame((self.sequence + 1) & msgproto.MESSAGE_SEQ_MASK,
++                                  payload))
++        if len(self.replies) > MAX_REPLY_BYTES:
++            self.fault("MCU response buffer exceeded")
++
++    def send(self, data):
++        if self.peer is None:
++            return
++        if len(self.output) + len(data) > MAX_REPLY_BYTES:
++            self.fault("Ethernet response buffer exceeded")
++            return
++        self.output.extend(data)
++        self.loop.set_fd_wake(self.peer_handler, is_writeable=True)
++
++    def write(self, eventtime):
++        if self.peer is None:
++            return
++        try:
++            written = self.peer.send(self.output)
++        except BlockingIOError:
++            return
++        except OSError as exc:
++            self.fault("Ethernet write failed: %s" % exc)
++            return
++        del self.output[:written]
++        if not self.output:
++            self.loop.set_fd_wake(self.peer_handler)
++
++    def close(self):
++        self.serial.raw_observer = None
++        if self.peer is not None:
++            self.loop.unregister_fd(self.peer_handler)
++            self.peer.close()
++            self.peer = None
++        if self.listener_handler is not None:
++            self.loop.unregister_fd(self.listener_handler)
++            self.listener.close()
++            self.listener_handler = None
++        if self.timer is not None:
++            self.loop.unregister_timer(self.timer)
++            self.timer = None
++
++
++def main():
++    parser = argparse.ArgumentParser(description=__doc__)
++    parser.add_argument('--bind', required=True, help='Allwinner IPv4 address')
++    parser.add_argument('--host', required=True, help='Allowed Klippy IPv4 address')
++    parser.add_argument('--uart', action='append', nargs=2, required=True,
++                        metavar=('DEVICE', 'PORT'))
++    parser.add_argument('--test-pipe', action='store_true')
++    args = parser.parse_args()
++
++    logging.basicConfig(level=logging.INFO,
++                        format='%(asctime)s %(levelname)s %(message)s')
++    loop = reactor.Reactor()
++    links, serials = [], []
++    failed = False
++
++    def fault(reason):
++        nonlocal failed
++        if failed:
++            return
++        failed = True
++        logging.error("Stopping printer links: %s", reason)
++        for link in links:
++            link.close()
++        for serial in serials:
++            if serial.get_serialqueue() is not None:
++                try:
++                    serial.send('emergency_stop')
++                except serialhdl.error:
++                    logging.exception("Failed to stop %s", serial.mcu_name)
++        loop.register_callback(lambda _: loop.end(), loop.monotonic() + .25)
++
++    def start(eventtime):
++        try:
++            ready = []
++            for path, port in args.uart:
++                serial = BridgeSerial(loop, mcu_name=path)
++                serials.append(serial)
++                if args.test_pipe:
++                    serial.connect_pipe(path)
++                else:
++                    serial.connect_uart(path, 230400)
++                ready.append((serial, int(port)))
++            for serial, port in ready:
++                links.append(UARTLink(loop, serial, args.bind, port,
++                                      args.host, fault))
++        except (OSError, ValueError, serialhdl.error) as exc:
++            fault(str(exc))
++
++    loop.register_callback(start)
++    try:
++        loop.run()
++    finally:
++        for link in links:
++            link.close()
++        for serial in serials:
++            serial.disconnect()
++        loop.finalize()
++    return int(failed)
++
++
++if __name__ == '__main__':
++    raise SystemExit(main())
+diff --git a/klippy/mcu.py b/klippy/mcu.py
+index f30056cd..ee3b9e29 100644
+--- a/klippy/mcu.py
++++ b/klippy/mcu.py
+@@ -796,8 +796,11 @@ class MCUConnectHelper:
+             self._printer.load_object(config, 'canbus_stats %s' % (name,))
+         else:
+             self._serialport = config.get('serial')
+-            if not (self._serialport.startswith("/dev/rpmsg_")
+-                    or self._serialport.startswith("/tmp/klipper_host_")):
++            if self._serialport.startswith("ad5m://"):
++                config.getchoice("restart_method", {"command": "command"},
++                                 "command")
++            elif not self._serialport.startswith(("/dev/rpmsg_",
++                                                 "/tmp/klipper_host_")):
+                 self._baud = config.getint('baud', 250000, minval=2400)
+         # Shutdown tracking
+         self._emergency_stop_cmd = None
+@@ -873,6 +876,8 @@ class MCUConnectHelper:
+                 nodeid = cbid.get_nodeid(self._serialport)
+                 self._serial.connect_canbus(self._serialport, nodeid,
+                                             self._canbus_iface)
++            elif self._serialport.startswith("ad5m://"):
++                self._serial.connect_ad5m_bridge(self._serialport)
+             elif self._baud:
+                 rts = self._restart_helper.lookup_attach_uart_rts()
+                 self._serial.connect_uart(self._serialport, self._baud, rts)
+diff --git a/klippy/serialhdl.py b/klippy/serialhdl.py
+index adc59163..a46dab2c 100644
+--- a/klippy/serialhdl.py
++++ b/klippy/serialhdl.py
+@@ -3,7 +3,8 @@
+ # Copyright (C) 2016-2021  Kevin O'Connor <kevin@koconnor.net>
+ #
+ # This file may be distributed under the terms of the GNU GPLv3 license.
+-import logging, threading, os
++import errno, logging, os, socket, threading
++from urllib.parse import urlsplit
+ import serial
+ 
+ import msgproto, chelper, util
+@@ -31,6 +32,7 @@ class SerialReader:
+         # Threading
+         self.lock = threading.Lock()
+         self.background_thread = None
++        self.raw_observer = None
+         # Message handlers
+         self.handlers = {}
+         self.register_response(self._handle_unknown_init, '#unknown')
+@@ -48,6 +50,10 @@ class SerialReader:
+             count = response.len
+             if count < 0:
+                 break
++            observer = self.raw_observer
++            if observer is not None and observer(
++                    bytes(response.msg[0:count]), response.notify_id):
++                continue
+             if response.notify_id:
+                 params = {'#sent_time': response.sent_time,
+                           '#receive_time': response.receive_time}
+@@ -84,13 +90,17 @@ class SerialReader:
+                     # Done
+                     return identify_data
+                 identify_data += msgdata
+-    def _start_session(self, serial_dev, serial_fd_type=b'u', client_id=0):
++    def _start_session(self, serial_dev, serial_fd_type=b'u', client_id=0,
++                       receive_window=None):
+         self.serial_dev = serial_dev
+         self.serialqueue = self.ffi_main.gc(
+             self.ffi_lib.serialqueue_alloc(serial_dev.fileno(),
+                                            serial_fd_type, client_id,
+                                            self.sq_name),
+             self.ffi_lib.serialqueue_free)
++        if receive_window is not None:
++            self.ffi_lib.serialqueue_set_receive_window(
++                self.serialqueue, receive_window)
+         self.background_thread = threading.Thread(target=self._bg_thread)
+         self.background_thread.start()
+         # Obtain and load the data dictionary from the firmware
+@@ -112,7 +122,8 @@ class SerialReader:
+         if wire_freq is not None:
+             self.ffi_lib.serialqueue_set_wire_frequency(self.serialqueue,
+                                                         wire_freq)
+-        receive_window = msgparser.get_constant_int('RECEIVE_WINDOW', None)
++        if receive_window is None:
++            receive_window = msgparser.get_constant_int('RECEIVE_WINDOW', None)
+         if receive_window is not None:
+             self.ffi_lib.serialqueue_set_receive_window(
+                 self.serialqueue, receive_window)
+@@ -183,6 +194,47 @@ class SerialReader:
+             ret = self._start_session(serial_dev)
+             if ret:
+                 break
++    def connect_ad5m_bridge(self, address):
++        try:
++            url = urlsplit(address)
++            host, port = url.hostname, url.port
++            if (not host or not port or url.username is not None
++                or url.path or url.query or url.fragment):
++                raise ValueError()
++            addr = socket.getaddrinfo(host, port, socket.AF_INET,
++                                      socket.SOCK_STREAM)[0][-1]
++        except (ValueError, OSError):
++            self._error("Invalid AD5M bridge address '%s'", address)
++        deadline = self.reactor.monotonic() + 90.
++        while self.reactor.monotonic() < deadline:
++            conn = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
++            try:
++                conn.setblocking(False)
++                conn.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
++                result = conn.connect_ex(addr)
++                connect_deadline = self.reactor.monotonic() + 3.
++                while result == errno.EINPROGRESS:
++                    if self.reactor.monotonic() >= connect_deadline:
++                        result = errno.ETIMEDOUT
++                        break
++                    self.reactor.pause(self.reactor.monotonic() + .05)
++                    result = conn.getsockopt(socket.SOL_SOCKET, socket.SO_ERROR)
++                    if not result:
++                        try:
++                            conn.getpeername()
++                        except OSError as exc:
++                            if exc.errno != errno.ENOTCONN:
++                                raise
++                            result = errno.EINPROGRESS
++                # Keep a single frame in flight on the logical link. The
++                # bridge advances its sequence after the wire-level ACK.
++                if not result and self._start_session(conn, receive_window=1):
++                    return
++            except OSError as exc:
++                logging.info("%sAD5M bridge connect: %s", self.warn_prefix, exc)
++            conn.close()
++            self.reactor.pause(self.reactor.monotonic() + 1.)
++        self._error("Unable to connect to AD5M bridge '%s'", address)
+     def connect_uart(self, serialport, baud, rts=True):
+         # Initial connection
+         logging.info("%sStarting serial connect", self.warn_prefix)

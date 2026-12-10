@@ -1,5 +1,6 @@
 """Exercise firmware telemetry over a PTY, then query it through Klippy."""
 
+import argparse
 from collections import deque
 from contextlib import contextmanager
 import json
@@ -17,7 +18,7 @@ def running(command, logfile):
         command, stdout=log, stderr=subprocess.STDOUT
     ) as proc:
         try:
-            yield
+            yield proc
         finally:
             proc.terminate()
             proc.wait(timeout=5)
@@ -132,10 +133,12 @@ def check_firmware(tty, batch):
           "stepper, homing trigger and shutdown checks passed")
 
 
-def check_host(src, tty, work):
+def check_host(src, tty, work, eboard=None):
     config = work / "printer.cfg"
     api = work / "klippy.sock"
-    config.write_text(f"""[mcu]
+    secondary = f"[mcu eboard]\nserial: {eboard}\n" if eboard else ""
+    config.write_text(f"""{secondary}
+[mcu]
 serial: {tty}
 move_queue_report_batch: 8
 
@@ -208,12 +211,71 @@ accel: 1000
             print("Klippy API after virtual movement:", json.dumps(after, sort_keys=True))
 
 
+def check_shutdown(tty):
+    import reactor
+    import serialhdl
+
+    loop = reactor.Reactor()
+    link = serialhdl.SerialReader(loop)
+    result = []
+
+    def query(eventtime):
+        try:
+            link.connect_pipe(str(tty))
+            result.append(link.send_with_response("get_config", "config"))
+        finally:
+            link.disconnect()
+            loop.end()
+
+    loop.register_callback(query)
+    loop.run()
+    assert result and result[0]["is_shutdown"], result
+
+
+def check_bridge(src, firmware, work):
+    main = work / "main.tty"
+    eboard = work / "eboard.tty"
+    with socket.socket() as main_port, socket.socket() as eboard_port:
+        main_port.bind(("127.0.0.1", 0))
+        eboard_port.bind(("127.0.0.1", 0))
+        main_port_num = main_port.getsockname()[1]
+        eboard_port_num = eboard_port.getsockname()[1]
+    bridge_log = work / "bridge.log"
+    with running([str(firmware), "-I", str(main)], work / "main.log"), \
+         running([str(firmware), "-I", str(eboard)], work / "eboard.log"):
+        wait_for_path(main)
+        wait_for_path(eboard)
+        command = [sys.executable, str(src / "klippy/ad5m_bridge.py"),
+                   "--bind", "127.0.0.1", "--host", "127.0.0.1", "--test-pipe",
+                   "--uart", str(main), str(main_port_num),
+                   "--uart", str(eboard), str(eboard_port_num)]
+        with running(command, bridge_log) as bridge:
+            deadline = time.monotonic() + 10
+            while bridge_log.read_text().count("Listening on") != 2:
+                assert bridge.poll() is None and time.monotonic() < deadline
+                time.sleep(.02)
+            check_host(src, f"ad5m://127.0.0.1:{main_port_num}", work,
+                       eboard=f"ad5m://127.0.0.1:{eboard_port_num}")
+            assert bridge.wait(timeout=5) == 1, bridge_log.read_text()
+            assert "Klippy disconnected" in bridge_log.read_text()
+        check_shutdown(main)
+        check_shutdown(eboard)
+    print("TCP bridge forwarded mainboard motion and stopped both MCUs on disconnect")
+
+
 def main():
-    src = Path(sys.argv[1]).resolve()
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("klipper_source", type=Path)
+    parser.add_argument("--bridge", action="store_true")
+    args = parser.parse_args()
+    src = args.klipper_source.resolve()
     sys.path.insert(0, str(src / "klippy"))
     firmware = src / "out-linux/klipper.elf"
     work = Path(tempfile.mkdtemp(prefix="telemetry-", dir=src.parent))
     print("Native test logs:", work, flush=True)
+    if args.bridge:
+        check_bridge(src, firmware, work)
+        return
     for batch in (8, 16):
         tty = work / f"mcu-{batch}.tty"
         with running([str(firmware), "-I", str(tty)], work / f"mcu-{batch}.log"):

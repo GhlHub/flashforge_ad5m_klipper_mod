@@ -26,7 +26,8 @@ Set `CROSS_PREFIX` if the Arm tools are outside `PATH`. The build produces
 `firmware/eboard/`. The mainboard application starts at `0x08000000`.
 The toolhead application starts at `0x08010000`, after the factory bootloader.
 Use these outputs for development and testing. An external-mode printer
-installation also requires the Allwinner bridge and local homing support.
+installation still requires local X/Y homing support and validation on the
+printer.
 
 ## Verify slot reporting without printer hardware
 
@@ -46,3 +47,19 @@ homing-trigger cleanup, shutdown cleanup, and the first step command in the
 Klippy report. `host_move_commands` includes the first step command even
 when its clock is zero. `host_heap_insertions` still reports how many entries
 the existing queue predictor recorded. These counters serve as diagnostics.
+
+## Verify the Ethernet transport
+
+After building the native Linux MCU above, run the same host test through
+the bridge with both UARTs represented by separate simulated MCUs.
+
+```sh
+"$workspace/venv/bin/python" tests/move_queue/check_native.py "$workspace/klipper" --bridge
+```
+
+The Allwinner-side bridge owns the physical UART sessions and uses each
+MCU's acknowledgment before advancing the corresponding Ethernet session.
+The test sends motion to the simulated mainboard, reads its move-slot
+reports on Klippy, and confirms both simulated MCUs enter shutdown when
+Klippy disconnects. This test uses TCP loopback on Ubuntu. It does not
+measure the bridge's timing or throughput on the Allwinner.
