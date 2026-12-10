@@ -77,6 +77,14 @@ serial: ad5m://127.0.0.1:{head_port}
 address: 127.0.0.1
 port: {home_port}
 
+[pwm_tool main_output]
+pin: gpio10
+maximum_mcu_duration: 0.65
+
+[pwm_tool head_output]
+pin: eboard:gpio10
+maximum_mcu_duration: 0.65
+
 [printer]
 kinematics: corexy
 max_velocity: 600
@@ -126,7 +134,8 @@ position_max: 10
 """)
 
 
-def home_axis(api, klippy, gpio, logfile, axis, pin, pause_host=False):
+def home_axis(api, klippy, gpio, logfile, axis, pin, pause_host=False,
+              check_outputs=None):
     gpio[pin] = 1
     api.send("gcode/script", {"script": f"G28 {axis}"})
     wait_log(logfile, f"Local {axis} homing: approach")
@@ -136,9 +145,13 @@ def home_axis(api, klippy, gpio, logfile, axis, pin, pause_host=False):
         time.sleep(.63)
         gpio[pin] = 0
         wait_log(logfile, f"Local {axis} homing: retract")
+        if check_outputs is not None:
+            check_outputs()
         time.sleep(.37)
         gpio[pin] = 1
         wait_log(logfile, f"Local {axis} homing: slow approach")
+        if check_outputs is not None:
+            check_outputs()
         time.sleep(.84)
         gpio[pin] = 0
         wait_log(logfile, f"Local {axis} homing completed")
@@ -164,8 +177,10 @@ def main():
     print("Local homing test logs:", work, flush=True)
     main_tty, head_tty = work / "main.tty", work / "head.tty"
     main_port, head_port, home_port = add_ports(3)
-    gpio_path = work / "head-gpio"
-    gpio_path.write_bytes(bytes(16))
+    main_gpio_path = work / "main-gpio"
+    head_gpio_path = work / "head-gpio"
+    for path in (main_gpio_path, head_gpio_path):
+        path.write_bytes(bytes(16))
     bridge_log = work / "bridge.log"
     config = work / "printer.cfg"
     api_path = work / "klippy.sock"
@@ -173,12 +188,16 @@ def main():
 
     with ExitStack() as stack:
         stack.enter_context(running([firmware, "-I", str(main_tty)],
-                                    work / "main.log"))
+                                    work / "main.log",
+                                    env={**os.environ,
+                                         "KLIPPER_TEST_GPIO_FILE": str(main_gpio_path)}))
         stack.enter_context(running([firmware, "-I", str(head_tty)],
                                     work / "head.log",
                                     env={**os.environ,
-                                         "KLIPPER_TEST_GPIO_FILE": str(gpio_path)}))
-        gp_file = stack.enter_context(gpio_path.open("r+b"))
+                                         "KLIPPER_TEST_GPIO_FILE": str(head_gpio_path)}))
+        main_gp_file = stack.enter_context(main_gpio_path.open("r+b"))
+        main_gpio = stack.enter_context(mmap.mmap(main_gp_file.fileno(), 16))
+        gp_file = stack.enter_context(head_gpio_path.open("r+b"))
         gpio = stack.enter_context(mmap.mmap(gp_file.fileno(), 16))
         gpio[0] = gpio[1] = 1
         wait_for_path(main_tty)
@@ -206,7 +225,18 @@ def main():
             time.sleep(.05)
 
         home_axis(api, klippy, gpio, bridge_log, "X", 0, pause_host=True)
-        home_axis(api, klippy, gpio, bridge_log, "Y", 1)
+        result = api.ask("gcode/script", {
+            "script": "SET_PIN PIN=main_output VALUE=1\n"
+                      "SET_PIN PIN=head_output VALUE=1\nM400",
+        })
+        assert "error" not in result, result
+
+        def check_outputs():
+            assert (main_gpio[10], gpio[10]) == (1, 1), bridge_log.read_text()
+
+        home_axis(api, klippy, gpio, bridge_log, "Y", 1,
+                  check_outputs=check_outputs)
+        check_outputs()
         result = api.ask("gcode/script", {"script": "G91\nG1 X-.5 Y-.5 F60\nM400"})
         assert "error" not in result, result
         moved = api.position()
@@ -214,12 +244,15 @@ def main():
         assert all(abs(value - 109.5) < .2 for value in moved["position"][:2]), moved
         print("Homed X while Klippy was suspended, homed Y, and resumed motion",
               flush=True)
+        print("Both timed outputs kept receiving updates through local Y homing",
+              flush=True)
 
         # Leave the X endstop asserted across all stages of the next request.
         result = api.ask("gcode/script", {"script": "G28 X"})
         wait_log(bridge_log, "Endstop stayed triggered after retract")
         assert "error" in result, result
         assert bridge.wait(timeout=3) == 1
+        assert (main_gpio[10], gpio[10]) == (0, 0)
         assert "x" not in api.position()["homed_axes"]
         print("A stuck endstop failed homing and shut down the MCU links", flush=True)
 

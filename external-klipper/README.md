@@ -142,8 +142,10 @@ Ubuntu.
 The test drives the simulated endstop inputs outside Klippy. It suspends
 Klippy during X homing and observes the complete approach, retract and
 second approach on the bridge. It then resumes Klippy, homes Y, and jogs
-both axes. A stuck-switch test checks that a failed home leaves the axis
-unhomed and shuts down the links.
+both axes. Two simulated timed outputs, one on each MCU, require periodic
+refreshes from Klippy and stay active through Y homing. A stuck-switch test
+checks that a failed home leaves the axis unhomed, shuts down both links,
+and returns both outputs to their shutdown state.
 
 The default test uses reduced speeds for the native MCU's Linux scheduler.
 Use `--production-speed` to exercise the 5M's 25 and 2.5 mm/s profile. A
