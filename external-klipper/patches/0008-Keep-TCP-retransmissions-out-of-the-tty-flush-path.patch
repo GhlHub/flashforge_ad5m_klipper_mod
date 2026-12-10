@@ -1,0 +1,24 @@
+From 3480d7763996a035984f969dec8efa5d9f18b879 Mon Sep 17 00:00:00 2001
+From: Codex <codex@localhost>
+Date: Thu, 10 Dec 2026 10:56:18 -0800
+Subject: [PATCH] Keep TCP retransmissions out of the tty flush path
+
+---
+ klippy/serialhdl.py | 4 +++-
+ 1 file changed, 3 insertions(+), 1 deletion(-)
+
+diff --git a/klippy/serialhdl.py b/klippy/serialhdl.py
+index a46dab2c..2fc2259b 100644
+--- a/klippy/serialhdl.py
++++ b/klippy/serialhdl.py
+@@ -228,7 +228,9 @@ class SerialReader:
+                             result = errno.EINPROGRESS
+                 # Keep a single frame in flight on the logical link. The
+                 # bridge advances its sequence after the wire-level ACK.
+-                if not result and self._start_session(conn, receive_window=1):
++                # TCP uses the byte-stream transport without tty flushing.
++                if not result and self._start_session(conn, serial_fd_type=b't',
++                                                      receive_window=1):
+                     return
+             except OSError as exc:
+                 logging.info("%sAD5M bridge connect: %s", self.warn_prefix, exc)

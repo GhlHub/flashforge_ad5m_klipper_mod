@@ -27,8 +27,8 @@ Set `CROSS_PREFIX` if the Arm tools are outside `PATH`. The build produces
 `firmware/eboard/`. The mainboard application starts at `0x08000000`.
 The toolhead application starts at `0x08010000`, after the factory bootloader.
 The mod's flasher uses the mainboard's `klipper.bin` and the toolhead's
-`klipper.hex`. This branch has been exercised with simulated MCUs and needs
-timing and motion validation on a physical printer before use for printing.
+`klipper.hex`. Cold homing and a short jog have passed on a physical 5M.
+Sustained printing performance is still unverified.
 
 ## Prepare the two Linux systems
 
@@ -56,6 +56,8 @@ an ARM C helper built against the existing mod's SDK, and the mod flasher.
 Extract it inside the mod chroot at `/opt/ad5m-bridge`. Stage the built
 mainboard binary as `/opt/ad5m-bridge/firmware/mainboard.bin` and the
 toolhead Intel HEX file as `/opt/ad5m-bridge/firmware/eboard.hex`.
+Use `gzip -dc` on Ubuntu and feed the resulting plain tar stream to the
+printer's `tar -xf -` when staging the archive over SSH.
 
 For a supervised bench run, wait for the printer to finish its job, stop
 the on-printer Klippy service, and flash the staged MCU images.
@@ -132,6 +134,17 @@ slow approach, and completion for each of X and Y. On Ubuntu, verify that
 Klippy reports `xyz` homed and that `mcu.move_queue.freed` increased. Keep
 both logs for the bench result. The bridge log confirms that the endstop
 sequence ran on the Allwinner.
+
+### Physical bench result
+
+Commit `f21bd57` was tested on a 5M with both MCUs reporting
+`v0.14.0-18-g1338856`. Ubuntu issued separate Z, X, and Y homing commands
+with the heaters at zero and the bed at Z220 for X/Y. The Allwinner
+logged both complete X/Y sequences, and the reported trigger and stopped
+step counts matched on both motors. Ubuntu then jogged to X105 Y105
+without moving Z. The mainboard reported 541 cumulative released slots
+and zero occupied slots out of 1,024. Both original MCU versions were
+restored and KlipperScreen reconnected.
 
 ## Verify slot reporting without printer hardware
 
@@ -215,5 +228,5 @@ before refilling those slots and checks that all 1,024 commands drain.
 
 The same homing test has also passed with the cross-built bridge and
 Buildroot's ARM Python and libraries under Cortex-A7 QEMU user emulation.
-Physical UART timing and homing repeatability still need measurement on
-the printer.
+Repeated physical homing and a sustained print would provide additional
+timing coverage.

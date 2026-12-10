@@ -36,11 +36,12 @@ fi
 
 case "$action" in
     flash)
-        AD5M_KLIPPER_DIR="$here" "$here/update-mcus.sh" update
-        /etc/init.d/S55mcu_boot start
+        # The wrapper holds the lock. Keep it out of vendor flasher children.
+        AD5M_KLIPPER_DIR="$here" "$here/update-mcus.sh" update 9>&-
+        /etc/init.d/S55mcu_boot start 9>&-
         ;;
     run)
-        AD5M_KLIPPER_DIR="$here" "$here/update-mcus.sh" check_update
+        AD5M_KLIPPER_DIR="$here" "$here/update-mcus.sh" check_update 9>&-
         printer_ip=$1
         ryzen_ip=$2
         shift 2
@@ -50,8 +51,8 @@ case "$action" in
         ;;
     restore)
         unset AD5M_KLIPPER_DIR
-        "$here/update-mcus.sh" update
-        /etc/init.d/S55mcu_boot start
+        "$here/update-mcus.sh" update 9>&-
+        /etc/init.d/S55mcu_boot start 9>&-
         /etc/init.d/S60klipper start 9>&-
         ;;
 esac
