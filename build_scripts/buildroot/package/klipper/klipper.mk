@@ -7,6 +7,7 @@
 KLIPPER_VERSION = v0.13.0-285-gfc2aaae69-ffadm5
 KLIPPER_SITE = https://github.com/xblax/klipper.git
 KLIPPER_SITE_METHOD = git
+KLIPPER_BUILD_VERSION = $(KLIPPER_VERSION)-Buildroot-slot-report1
 
 KLIPPER_LICENSE = GPL-3.0
 KLIPPER_LICENSE_FILES = COPYING
@@ -44,17 +45,12 @@ define KLIPPER_INSTALL_TARGET_CMDS
 	cp -r $(@D)/klippy $(@D)/docs $(@D)/config $(@D)/scripts $(TARGET_DIR)/opt/klipper/
 
 	$(INSTALL) -m 0644 $(@D)/README.md $(@D)/COPYING  $(TARGET_DIR)/opt/klipper/
-
-    printf "%s-%s\n" \
-      "$(KLIPPER_VERSION)" "Buildroot" \
-      > $(TARGET_DIR)/opt/klipper/klippy/.version
+    printf '%s\n' '$(KLIPPER_BUILD_VERSION)' > $(TARGET_DIR)/opt/klipper/klippy/.version
 endef
 
 define KLIPPER_BUILD_MCU_FIRMWARES
 	$(if $(KLIPPER_MCU_CONFIGS_LIST),
-		printf "%s-%s\n" \
-			"$(KLIPPER_VERSION)" "Buildroot" \
-			> $(@D)/klippy/.version
+		printf '%s\n' '$(KLIPPER_BUILD_VERSION)' > $(@D)/klippy/.version
 		$(foreach config,$(KLIPPER_MCU_CONFIGS_LIST),
 			$(call KLIPPER_BUILD_MCU_FIRMWARE,$(config))
 		)
