@@ -62,16 +62,15 @@ the on-printer Klippy service, and flash the staged MCU images.
 
 ```sh
 /etc/init.d/S60klipper stop
-AD5M_KLIPPER_DIR=/opt/ad5m-bridge /opt/ad5m-bridge/update-mcus.sh update
+/opt/ad5m-bridge/bench.sh flash
 ```
 
-After the flasher reports success on both boards, run the bridge in the
-mod chroot using its Python environment.
+The bench command runs the mod's MCU boot step after flashing both boards.
+This step starts the toolhead application through its bootloader and resets
+the mainboard. Start the bridge in the foreground in the mod chroot.
 
 ```sh
-/usr/bin/python3 /opt/ad5m-bridge/klippy/ad5m_bridge.py \
-    --bind "$printer_ip" --host "$ryzen_ip" \
-    --uart /dev/ttyS5 7120 --uart /dev/ttyS1 7121 --home-port 7122
+/opt/ad5m-bridge/bench.sh run "$printer_ip" "$ryzen_ip"
 ```
 
 Start the host using the configuration and Unix socket on Ubuntu.
@@ -84,16 +83,22 @@ Start the host using the configuration and Unix socket on Ubuntu.
 
 The Ethernet listeners accept the specified host address on a trusted
 wired network. If the bridge detects a lost Klippy link it shuts down
-both MCUs and exits. Restart the bridge with `--reset-mcus` to recover
-without power cycling. The bridge confirms both MCU shutdowns, resets the
-boards, and verifies their fresh configuration before it opens the TCP
-listeners. Restart Klippy and home the printer again before resuming motion.
+both MCUs and exits. A foreground Ctrl+C follows the same shutdown path.
+To recover without power cycling, run
+`bench.sh run "$printer_ip" "$ryzen_ip" --reset-mcus` from the chroot.
+The bridge confirms both MCU shutdowns, resets the boards, and verifies
+their fresh configuration before it opens the TCP listeners. Restart
+Klippy and home the printer again before resuming motion.
 
-To return to the installed mode, stop the bridge and run
-`/usr/libexec/mcu_update.sh update` followed by
-`/etc/init.d/S60klipper start` inside the mod chroot. The normal boot
-sequence also checks the installed mode's MCU version against the version
-marker and restores the installed firmware when they differ.
+To return to the installed mode, stop the bridge and wait for it to exit,
+then run `/opt/ad5m-bridge/bench.sh restore` inside the mod chroot.
+It flashes the installed mode's images, runs the MCU boot step, and
+starts the installed Klippy service. The normal boot sequence also checks
+the installed mode's MCU version against the version marker and restores
+the installed firmware when they differ.
+
+The bench commands and the foreground bridge share a lock so they cannot
+flash or open the same UARTs concurrently.
 
 ## Check homing on the printer
 
@@ -179,6 +184,9 @@ both axes. Two simulated timed outputs, one on each MCU, require periodic
 refreshes from Klippy and stay active through Y homing. A stuck-switch test
 checks that a failed home leaves the axis unhomed, shuts down both links,
 and returns both outputs to their shutdown state.
+
+Use `--interrupt-bridge` to send the foreground Ctrl+C signal during local
+X homing and check for the same MCU shutdown and unhomed axis.
 
 The default test uses reduced speeds for the native MCU's Linux scheduler.
 Use `--production-speed` to exercise the 5M's 25 and 2.5 mm/s profile. A

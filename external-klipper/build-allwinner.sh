@@ -25,4 +25,6 @@ rm -- "$out/source.tar"
 git -C "$source" describe --always --tags --long > "$out/klippy/.version"
 install -m 0755 "$here/../build_overlays/common/usr/libexec/mcu_update.sh" \
     "$out/update-mcus.sh"
-tar -czf "$out/ad5m-allwinner-bridge.tar.gz" -C "$out" klippy COPYING update-mcus.sh
+install -m 0755 "$here/bench.sh" "$out/bench.sh"
+tar -czf "$out/ad5m-allwinner-bridge.tar.gz" -C "$out" \
+    klippy COPYING update-mcus.sh bench.sh

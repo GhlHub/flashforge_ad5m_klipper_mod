@@ -1,0 +1,27 @@
+From 46e299c367b2141b19d1cad4072415bfa16311e3 Mon Sep 17 00:00:00 2001
+From: Codex <codex@localhost>
+Date: Thu, 10 Dec 2026 08:42:20 -0800
+Subject: [PATCH] Shut down both MCUs when foreground bridge is interrupted
+
+---
+ klippy/ad5m_bridge.py | 7 +++++--
+ 1 file changed, 5 insertions(+), 2 deletions(-)
+
+diff --git a/klippy/ad5m_bridge.py b/klippy/ad5m_bridge.py
+index dca34929..be97ca71 100644
+--- a/klippy/ad5m_bridge.py
++++ b/klippy/ad5m_bridge.py
+@@ -465,8 +465,11 @@ def main():
+ 
+     def start(eventtime):
+         nonlocal homing
+-        signal.signal(signal.SIGTERM, lambda *_: loop.register_async_callback(
+-            lambda _: fault("Bridge service stopped")))
++        def stop_from_signal(signum, frame):
++            loop.register_async_callback(lambda _: fault("Bridge service stopped"))
++
++        signal.signal(signal.SIGTERM, stop_from_signal)
++        signal.signal(signal.SIGINT, stop_from_signal)
+         try:
+             ready = connect_mcus(loop, args.uart, args.test_pipe, serials)
+             if args.reset_mcus:

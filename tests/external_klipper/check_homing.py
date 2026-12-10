@@ -199,6 +199,8 @@ def main():
                         help="Use the 5M's 25 and 2.5 mm/s homing speeds")
     parser.add_argument("--paced-uart", action="store_true",
                         help="Use the production serial path through 230400-baud PTYs")
+    parser.add_argument("--interrupt-bridge", action="store_true",
+                        help="Interrupt the bridge during X homing instead of testing a stuck switch")
     args = parser.parse_args()
     klipper = args.klipper_source.resolve()
     firmware = str(klipper / "out-linux/klipper.elf")
@@ -294,14 +296,28 @@ def main():
             check_paced_motion(api)
             check_outputs()
 
-        # Leave the X endstop asserted across all stages of the next request.
-        result = api.ask("gcode/script", {"script": "G28 X"})
-        wait_log(bridge_log, "Endstop stayed triggered after retract")
+        if args.interrupt_bridge:
+            gpio[0] = 1
+            api.send("gcode/script", {"script": "G28 X"})
+            wait_log(bridge_log, "Local X homing: approach", count=2)
+            time.sleep(.65)
+            assert bridge.poll() is None
+            bridge.send_signal(signal.SIGINT)
+            result = api.receive()
+            wait_log(bridge_log, "Bridge service stopped")
+        else:
+            # Leave the X endstop asserted across all stages of the request.
+            result = api.ask("gcode/script", {"script": "G28 X"})
+            wait_log(bridge_log, "Endstop stayed triggered after retract")
         assert "error" in result, result
         assert bridge.wait(timeout=3) == 1
         assert (main_gpio[10], gpio[10]) == (0, 0)
         assert "x" not in api.position()["homed_axes"]
-        print("A stuck endstop failed homing and shut down the MCU links", flush=True)
+        if args.interrupt_bridge:
+            print("Ctrl+C during X homing left X unhomed and shut down both MCU outputs",
+                  flush=True)
+        else:
+            print("A stuck endstop failed homing and shut down the MCU links", flush=True)
 
 
 if __name__ == "__main__":
