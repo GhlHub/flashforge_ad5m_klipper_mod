@@ -1,0 +1,951 @@
+From 04a6d4ee76e8040c16400384ab32a705b121cf1e Mon Sep 17 00:00:00 2001
+From: Codex <codex@localhost>
+Date: Thu, 10 Dec 2026 08:10:58 -0800
+Subject: [PATCH] Run CoreXY homing on the Allwinner MCU bridge
+
+---
+ klippy/ad5m_bridge.py        | 193 ++++++++++++++++-
+ klippy/ad5m_local_homing.py  | 387 +++++++++++++++++++++++++++++++++++
+ klippy/extras/ad5m_homing.py | 158 ++++++++++++++
+ klippy/kinematics/corexy.py  |  10 +-
+ klippy/mcu.py                |   4 +
+ klippy/stepper.py            |   7 +-
+ 6 files changed, 754 insertions(+), 5 deletions(-)
+ create mode 100644 klippy/ad5m_local_homing.py
+ create mode 100644 klippy/extras/ad5m_homing.py
+
+diff --git a/klippy/ad5m_bridge.py b/klippy/ad5m_bridge.py
+index 7f551bb6..dbdfe5fe 100644
+--- a/klippy/ad5m_bridge.py
++++ b/klippy/ad5m_bridge.py
+@@ -1,9 +1,12 @@
+ # This file may be distributed under the terms of the GNU GPLv3 license.
+ """Ethernet transport for the AD5M Allwinner's MCU UARTs."""
+ import argparse
++import json
+ import logging
++import signal
+ import socket
+ 
++import ad5m_local_homing
+ import msgproto
+ import reactor
+ import serialhdl
+@@ -12,6 +15,15 @@ ACK_TIMEOUT = 2.
+ LEASE_TIMEOUT = 5.
+ BRIDGE_NOTIFY = 1 << 63
+ MAX_REPLY_BYTES = 8192
++MAX_HOMING_REQUEST = 2048
++REMOTE_MOTION = frozenset((
++    'queue_step', 'set_next_step_dir', 'reset_step_clock',
++    'stepper_stop_on_trigger', 'endstop_home', 'trsync_start',
++    'trsync_set_timeout', 'trsync_trigger', 'stepper_get_position',
++    'endstop_query_state', 'get_uptime', 'reset', 'config_reset',
++))
++LOCAL_RESPONSES = frozenset(('uptime', 'stepper_position', 'endstop_state',
++                             'trsync_state'))
+ 
+ 
+ class BridgeSerial(serialhdl.SerialReader):
+@@ -41,6 +53,7 @@ class UARTLink:
+         self.listener_handler = loop.register_fd(self.listener.fileno(),
+                                                   self.accept)
+         self.serial.raw_observer = self.observe_wire
++        self.home_active = False
+         self.peer = None
+         self.peer_handler = None
+         self.input = bytearray()
+@@ -111,6 +124,9 @@ class UARTLink:
+             self.last_receive = eventtime
+             if seq == self.sequence and payload:
+                 if self.pending is None:
++                    if self.home_active and not self.allow_during_home(payload):
++                        self.fault("Remote motion or homing request during local homing")
++                        return
+                     self.pending = payload
+                     self.last_send = eventtime
+                     self.serial.ffi_lib.serialqueue_send(
+@@ -128,14 +144,29 @@ class UARTLink:
+             self.fault("Unexpected Klippy frame sequence")
+             return
+ 
++    def allow_during_home(self, payload):
++        parser = self.serial.get_msgparser()
++        pos = 0
++        try:
++            while pos < len(payload):
++                msgid, _ = parser.msgid_parser.parse(payload, pos)
++                fmt = parser.messages_by_id[msgid]
++                if fmt.name in REMOTE_MOTION or fmt.name.startswith('config_'):
++                    return False
++                _, pos = fmt.parse(payload, pos)
++        except (IndexError, KeyError, msgproto.error):
++            return False
++        return pos == len(payload)
++
+     def observe_wire(self, packet, notify_id):
+         if notify_id and notify_id != BRIDGE_NOTIFY:
+             return False
++        home_active = self.home_active
+         self.loop.register_async_callback(
+-            lambda _: self.receive_wire(packet, notify_id))
++            lambda _: self.receive_wire(packet, notify_id, home_active))
+         return bool(notify_id)
+ 
+-    def receive_wire(self, packet, notify_id):
++    def receive_wire(self, packet, notify_id, home_active):
+         if self.peer is None:
+             return
+         if notify_id:
+@@ -147,6 +178,15 @@ class UARTLink:
+             self.send(self.replies + frame(self.sequence))
+             self.replies.clear()
+             return
++        if home_active:
++            msgid, _ = self.serial.get_msgparser().msgid_parser.parse(
++                packet, msgproto.MESSAGE_HEADER_SIZE)
++            fmt = self.serial.get_msgparser().messages_by_id.get(msgid)
++            if fmt and fmt.name in LOCAL_RESPONSES:
++                return
++            if fmt and fmt.name in ('shutdown', 'is_shutdown', 'starting'):
++                self.fault("An MCU stopped responding during local homing")
++                return
+         payload = packet[msgproto.MESSAGE_HEADER_SIZE:-msgproto.MESSAGE_TRAILER_SIZE]
+         if self.pending is None:
+             self.send(frame(self.sequence, payload))
+@@ -196,20 +236,159 @@ class UARTLink:
+             self.timer = None
+ 
+ 
++class HomingServer:
++    def __init__(self, loop, links, bind_address, port, host, fault):
++        self.loop, self.links, self.host, self.fault = loop, links, host, fault
++        self.listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
++        self.listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
++        self.listener.bind((bind_address, port))
++        self.listener.listen(1)
++        self.listener.setblocking(False)
++        self.listener_handler = loop.register_fd(self.listener.fileno(), self.accept)
++        self.conn = self.handler = self.timer = None
++        self.input = bytearray()
++        self.active = False
++        logging.info("Local homing listening on %s port %d for %s",
++                     bind_address, port, host)
++
++    def accept(self, eventtime):
++        try:
++            conn, addr = self.listener.accept()
++        except BlockingIOError:
++            return
++        if addr[0] != self.host or self.conn is not None:
++            conn.close()
++            return
++        conn.setblocking(False)
++        self.conn = conn
++        self.handler = self.loop.register_fd(conn.fileno(), self.read)
++        self.timer = self.loop.register_timer(self.request_timeout, eventtime + 3.)
++        self.input.clear()
++
++    def request_timeout(self, eventtime):
++        self.reset_connection()
++        return self.loop.NEVER
++
++    def read(self, eventtime):
++        if self.conn is None:
++            return
++        try:
++            data = self.conn.recv(MAX_HOMING_REQUEST + 1)
++        except BlockingIOError:
++            return
++        except OSError:
++            data = b''
++        if self.active:
++            self.fault("Klippy abandoned local homing")
++            return
++        if not data:
++            self.reset_connection()
++            return
++        self.input.extend(data)
++        if len(self.input) > MAX_HOMING_REQUEST:
++            self.reply({'error': 'Local homing request too large'})
++            return
++        if b'\n' not in self.input:
++            return
++        if not self.input.endswith(b'\n') or self.input.count(b'\n') != 1:
++            self.reply({'error': 'Expected one local homing request'})
++            return
++        try:
++            plan = ad5m_local_homing.HomingPlan.from_request(json.loads(self.input))
++        except (ValueError, TypeError, KeyError) as exc:
++            self.reply({'error': 'Invalid local homing parameters: %s' % exc})
++            return
++        if any(link.peer is None for link in self.links):
++            self.reply({'error': 'Both MCU bridge links must be connected'})
++            return
++        self.loop.unregister_timer(self.timer)
++        self.timer = None
++        self.active = True
++        for link in self.links:
++            link.home_active = True
++            if link.pending is not None and not link.allow_during_home(link.pending):
++                self.fault("Remote MCU motion still pending at local homing start")
++                return
++        self.loop.register_callback(lambda _: self.execute(plan))
++
++    def check_alive(self):
++        if not self.active or self.conn is None:
++            raise ad5m_local_homing.HomingError("Local homing session was interrupted")
++
++    def execute(self, plan):
++        main, head = self.links
++        try:
++            self.check_alive()
++            worker = ad5m_local_homing.LocalHoming(main.serial, head.serial, plan,
++                                                    self.check_alive)
++            result = worker.run()
++            self.check_alive()
++            logging.info("Local %s homing completed: %s", plan.axis.upper(), result)
++        except (ad5m_local_homing.HomingError, serialhdl.error, msgproto.error) as exc:
++            self.report_fault(str(exc))
++            return
++        except Exception:
++            logging.exception("Local homing controller failure")
++            self.report_fault("Local homing controller failure")
++            return
++        self.reply(result)
++
++    def report_fault(self, reason):
++        # A caller may already have gone away. Either way, stop the MCUs.
++        try:
++            if self.conn is not None:
++                self.conn.sendall(json.dumps({'error': reason}).encode() + b'\n')
++        except OSError:
++            pass
++        self.fault(reason)
++
++    def reply(self, data):
++        try:
++            self.conn.sendall(json.dumps(data).encode() + b'\n')
++        except OSError:
++            if self.active:
++                self.fault("Could not return the local homing position")
++        self.reset_connection()
++
++    def reset_connection(self):
++        if self.timer is not None:
++            self.loop.unregister_timer(self.timer)
++            self.timer = None
++        if self.conn is not None:
++            self.loop.unregister_fd(self.handler)
++            self.conn.close()
++            self.conn = self.handler = None
++        self.active = False
++        for link in self.links:
++            link.home_active = False
++
++    def close(self):
++        self.reset_connection()
++        if self.listener_handler is not None:
++            self.loop.unregister_fd(self.listener_handler)
++            self.listener.close()
++            self.listener_handler = None
++
++
+ def main():
+     parser = argparse.ArgumentParser(description=__doc__)
+     parser.add_argument('--bind', required=True, help='Allwinner IPv4 address')
+     parser.add_argument('--host', required=True, help='Allowed Klippy IPv4 address')
+     parser.add_argument('--uart', action='append', nargs=2, required=True,
+                         metavar=('DEVICE', 'PORT'))
++    parser.add_argument('--home-port', type=int,
++                        help='Local homing port, with mainboard UART listed first')
+     parser.add_argument('--test-pipe', action='store_true')
+     args = parser.parse_args()
++    if args.home_port is not None and len(args.uart) != 2:
++        parser.error("--home-port requires mainboard and toolhead UARTs")
+ 
+     logging.basicConfig(level=logging.INFO,
+                         format='%(asctime)s %(levelname)s %(message)s')
+     loop = reactor.Reactor()
+     links, serials = [], []
+     failed = False
++    homing = None
+ 
+     def fault(reason):
+         nonlocal failed
+@@ -217,6 +396,8 @@ def main():
+             return
+         failed = True
+         logging.error("Stopping printer links: %s", reason)
++        if homing is not None:
++            homing.close()
+         for link in links:
+             link.close()
+         for serial in serials:
+@@ -228,6 +409,9 @@ def main():
+         loop.register_callback(lambda _: loop.end(), loop.monotonic() + .25)
+ 
+     def start(eventtime):
++        nonlocal homing
++        signal.signal(signal.SIGTERM, lambda *_: loop.register_async_callback(
++            lambda _: fault("Bridge service stopped")))
+         try:
+             ready = []
+             for path, port in args.uart:
+@@ -241,6 +425,9 @@ def main():
+             for serial, port in ready:
+                 links.append(UARTLink(loop, serial, args.bind, port,
+                                       args.host, fault))
++            if args.home_port is not None:
++                homing = HomingServer(loop, links, args.bind, args.home_port,
++                                      args.host, fault)
+         except (OSError, ValueError, serialhdl.error) as exc:
+             fault(str(exc))
+ 
+@@ -248,6 +435,8 @@ def main():
+     try:
+         loop.run()
+     finally:
++        if homing is not None:
++            homing.close()
+         for link in links:
+             link.close()
+         for serial in serials:
+diff --git a/klippy/ad5m_local_homing.py b/klippy/ad5m_local_homing.py
+new file mode 100644
+index 00000000..088efb77
+--- /dev/null
++++ b/klippy/ad5m_local_homing.py
+@@ -0,0 +1,387 @@
++# This file may be distributed under the terms of the GNU GPLv3 license.
++"""Run an AD5M CoreXY homing pass on the bridge's physical MCU links."""
++import logging
++import math
++from dataclasses import dataclass
++
++import chelper
++from extras.force_move import calc_move_time
++from extras.homing import ENDSTOP_SAMPLE_COUNT, ENDSTOP_SAMPLE_TIME
++from mcu import MCU_trsync
++
++UINT32 = 0xffffffff
++MOVE_LEAD = .120
++MOVE_UPDATE = .025
++MCU_QUERY_TIMEOUT = .75
++MAX_HOMING_ACCEL = 5000.
++# The same watchdog window used by the previous on-printer AD5M Klippy.
++TRSYNC_TIMEOUT = .100
++TRSYNC_STATE = "trsync_state oid=%c can_trigger=%c trigger_reason=%c clock=%u"
++TRSYNC_TIMEOUT_CMD = "trsync_set_timeout oid=%c clock=%u"
++TRSYNC_TRIGGER = "trsync_trigger oid=%c reason=%c"
++
++
++class HomingError(Exception):
++    pass
++
++
++def oid(value):
++    if type(value) is not int or not 0 <= value <= 255:
++        raise ValueError("Invalid MCU object ID")
++    return value
++
++
++def bounded(value, lower, upper):
++    if (type(value) not in (int, float) or not math.isfinite(value)
++        or not lower <= value <= upper):
++        raise ValueError("Invalid AD5M homing limit")
++    return float(value)
++
++
++@dataclass(frozen=True)
++class Motor:
++    oid: int
++    step_distance: float
++    inverted: bool
++
++
++@dataclass(frozen=True)
++class HomingPlan:
++    axis: str
++    direction: int
++    endstop_oid: int
++    endstop_value: int
++    main_trsync_oid: int
++    eboard_trsync_oid: int
++    motors: tuple
++    travel: float
++    speed: float
++    retract: float
++    retract_speed: float
++    second_speed: float
++    acceleration: float
++
++    @classmethod
++    def from_request(cls, data):
++        axis, direction = data['axis'], data['direction']
++        endstop_value = data['endstop_value']
++        if (axis not in ('x', 'y') or type(direction) is not int
++            or direction not in (-1, 1) or type(endstop_value) is not int
++            or endstop_value not in (0, 1)):
++            raise ValueError("Invalid AD5M axis or endstop direction")
++        motors = []
++        for motor in data['motors']:
++            if type(motor['inverted']) is not bool:
++                raise ValueError("Invalid AD5M motor direction")
++            motors.append(Motor(oid(motor['oid']),
++                                bounded(motor['step_distance'], .001, .2),
++                                motor['inverted']))
++        if len(motors) != 2 or motors[0].oid == motors[1].oid:
++            raise ValueError("AD5M CoreXY homing requires two different motors")
++        travel = bounded(data['travel'], .5, 400.)
++        retract = bounded(data['retract'], .2, min(travel, 20.))
++        speed = bounded(data['speed'], .5, 50.)
++        retract_speed = bounded(data['retract_speed'], .5, 50.)
++        second_speed = bounded(data['second_speed'], .2, speed)
++        acceleration = bounded(data['acceleration'], 10., MAX_HOMING_ACCEL)
++        return cls(axis, direction, oid(data['endstop_oid']), endstop_value,
++                   oid(data['main_trsync_oid']), oid(data['eboard_trsync_oid']),
++                   tuple(motors), travel, speed, retract, retract_speed,
++                   second_speed, acceleration)
++
++
++class Wire:
++    def __init__(self, serial):
++        self.serial = serial
++        self.loop = serial.get_reactor()
++        self.parser = serial.get_msgparser()
++        self.queue = serial.alloc_command_queue()
++        self.frequency = self.parser.get_constant_float('CLOCK_FREQ')
++        self.origin = None
++
++    def send(self, *commands):
++        payload = bytearray()
++        for command in commands:
++            payload.extend(self.parser.create_command(command))
++        if len(payload) > 59:
++            raise HomingError("Local MCU command batch is too large")
++        self.serial.raw_send(bytes(payload), 0, 0, self.queue)
++
++    def query(self, command, response, oid=None):
++        completed = self.loop.completion()
++        self.serial.register_response(
++            lambda p: self.loop.async_complete(completed, p), response, oid)
++        try:
++            self.send(command)
++            params = completed.wait(self.loop.monotonic() + MCU_QUERY_TIMEOUT)
++        finally:
++            self.serial.register_response(None, response, oid)
++        if params is None:
++            raise HomingError("Timed out waiting for %s" % response)
++        return params
++
++    def refresh_clock(self):
++        params = self.query("get_uptime", "uptime")
++        clock = (params['high'] << 32) | params['clock']
++        if not params['#sent_time']:
++            raise HomingError("Could not timestamp local MCU response")
++        midpoint = (params['#sent_time'] + params['#receive_time']) * .5
++        self.origin = midpoint - clock / self.frequency
++        self.serial.set_clock_est(self.frequency, midpoint, clock)
++
++    def clock(self, eventtime):
++        return round((eventtime - self.origin) * self.frequency)
++
++    def systime(self, clock32, near):
++        estimated = self.clock(near)
++        delta = ((clock32 - estimated + (1 << 31)) & UINT32) - (1 << 31)
++        return near + delta / self.frequency
++
++    def tag(self, fmt):
++        return self.parser.lookup_msgid(fmt)
++
++
++class Trigger:
++    def __init__(self, home):
++        self.home = home
++        self.loop = home.loop
++        self.ffi, self.lib = home.ffi, home.lib
++        self.dispatch = self.ffi.gc(self.lib.trdispatch_alloc(), self.lib.free)
++        self.members = []
++        self.results = {}
++        self.ready = self.loop.completion()
++        self.attached = False
++
++    def _status(self, wire, params):
++        if params['can_trigger'] or wire in self.results:
++            return
++        self.results[wire] = params['trigger_reason']
++        if len(self.results) == 2:
++            self.ready.complete(True)
++
++    def arm(self, speed, start):
++        home, plan = self.home, self.home.plan
++        targets = ((home.main, plan.main_trsync_oid),
++                   (home.head, plan.eboard_trsync_oid))
++        for index, (wire, oid) in enumerate(targets):
++            cobj = self.ffi.gc(self.lib.trdispatch_mcu_alloc(
++                self.dispatch, wire.serial.get_serialqueue(), wire.queue, oid,
++                wire.tag(TRSYNC_TIMEOUT_CMD), wire.tag(TRSYNC_TRIGGER),
++                wire.tag(TRSYNC_STATE)), self.lib.free)
++            start_clock = wire.clock(start)
++            expiry = round(wire.frequency * TRSYNC_TIMEOUT)
++            report = round(expiry * .30)
++            self.lib.trdispatch_mcu_setup(cobj, start_clock,
++                                          start_clock + expiry, expiry,
++                                          round(report * .80))
++            wire.serial.register_response(
++                lambda p, w=wire: self.loop.register_async_callback(
++                    lambda _: self._status(w, p)), 'trsync_state', oid)
++            self.members.append((wire, oid, cobj))
++
++        self.lib.trdispatch_start(self.dispatch, MCU_trsync.REASON_HOST_REQUEST)
++        self.attached = True
++        for index, (wire, oid, _) in enumerate(self.members):
++            start_clock = wire.clock(start)
++            expiry = round(wire.frequency * TRSYNC_TIMEOUT)
++            report = round(expiry * .30)
++            commands = [
++                "trsync_start oid=%d report_clock=%d report_ticks=%d"
++                " expire_reason=%d" %
++                (oid, (start_clock + index * (report // 2)) & UINT32, report,
++                 MCU_trsync.REASON_COMMS_TIMEOUT),
++                "trsync_set_timeout oid=%d clock=%d" %
++                (oid, (start_clock + expiry) & UINT32),
++            ]
++            if wire is home.main:
++                for motor in plan.motors:
++                    commands.append("stepper_stop_on_trigger oid=%d trsync_oid=%d"
++                                    % (motor.oid, oid))
++            wire.send(*commands)
++        self.rest_ticks = max(1, round(min(m.step_distance for m in plan.motors)
++                                       / speed * home.head.frequency))
++        home.head.send(
++            "endstop_home oid=%d clock=%d sample_ticks=%d sample_count=%d"
++            " rest_ticks=%d pin_value=%d trsync_oid=%d trigger_reason=%d" %
++            (plan.endstop_oid, home.head.clock(start) & UINT32,
++             round(ENDSTOP_SAMPLE_TIME * home.head.frequency),
++             ENDSTOP_SAMPLE_COUNT, self.rest_ticks, plan.endstop_value,
++             plan.eboard_trsync_oid, MCU_trsync.REASON_ENDSTOP_HIT))
++
++    def finish(self, found, near):
++        # On exhaustion, explicitly stop both MCUs before releasing the move.
++        if not found:
++            for wire, oid, _ in self.members:
++                wire.send("trsync_trigger oid=%d reason=%d" %
++                          (oid, MCU_trsync.REASON_PAST_END_TIME))
++            self.ready.wait(self.loop.monotonic() + MCU_QUERY_TIMEOUT)
++        self.close()
++        self.home.head.send(
++            "endstop_home oid=%d clock=0 sample_ticks=0 sample_count=0"
++            " rest_ticks=0 pin_value=0 trsync_oid=0 trigger_reason=0"
++            % self.home.plan.endstop_oid)
++        main_reason = self.results.get(self.home.main)
++        head_reason = self.results.get(self.home.head)
++        if (main_reason is None or head_reason is None
++            or max(main_reason, head_reason) >= MCU_trsync.REASON_COMMS_TIMEOUT):
++            raise HomingError("Local homing MCU communication timeout")
++        if not found or head_reason != MCU_trsync.REASON_ENDSTOP_HIT:
++            raise HomingError("Endstop did not trigger during local homing")
++        if main_reason != MCU_trsync.REASON_HOST_REQUEST:
++            raise HomingError("Mainboard did not confirm the local stop")
++        params = self.home.endstop_state()
++        sample_clock = (params['next_clock'] - self.rest_ticks) & UINT32
++        return self.home.head.systime(sample_clock, near)
++
++    def close(self):
++        if self.attached:
++            self.lib.trdispatch_stop(self.dispatch)
++            self.attached = False
++        for wire, oid, _ in self.members:
++            wire.serial.register_response(None, 'trsync_state', oid)
++        self.members.clear()
++
++
++class Motion:
++    def __init__(self, home, start, distance, speed, positions):
++        self.home = home
++        self.main = wire = home.main
++        self.ffi, self.lib = ffi, lib = home.ffi, home.lib
++        self.trapq = ffi.gc(lib.trapq_alloc(), lib.trapq_free)
++        self.kinematics = []
++        self.compressors = []
++        self.manager = ffi.gc(lib.steppersyncmgr_alloc(), lib.steppersyncmgr_free)
++        sync = lib.steppersyncmgr_alloc_steppersync(self.manager)
++        # Only the two homing steppers use this window. Leave room for output
++        # commands from Klippy, which continues to service heaters and fans.
++        lib.steppersync_setup_movequeue(sync, wire.serial.get_serialqueue(), 64)
++        base_clock = wire.clock(start)
++        reset = []
++        for index, motor in enumerate(home.plan.motors):
++            name = ffi.new('char[16]', ("ad5m_home_%d" % index).encode())
++            emitter = lib.steppersync_alloc_syncemitter(sync, name, True)
++            sc = lib.syncemitter_get_stepcompress(emitter)
++            self.compressors.append(sc)
++            lib.stepcompress_fill(
++                sc, motor.oid, round(.000025 * wire.frequency),
++                wire.tag("queue_step oid=%c interval=%u count=%hu add=%hi"),
++                wire.tag("set_next_step_dir oid=%c dir=%c"))
++            lib.stepcompress_set_invert_sdir(sc, motor.inverted)
++            sk = ffi.gc(lib.cartesian_stepper_alloc(
++                1., 1. if index == 0 else -1., 0.), lib.free)
++            self.kinematics.append(sk)
++            lib.itersolve_set_trapq(sk, self.trapq, motor.step_distance)
++            lib.syncemitter_set_stepper_kinematics(emitter, sk)
++            reset.append("reset_step_clock oid=%d clock=%d" %
++                         (motor.oid, base_clock & UINT32))
++        lib.steppersync_set_time(sync, wire.origin, wire.frequency)
++        for sc, position in zip(self.compressors, positions):
++            if (lib.stepcompress_reset(sc, base_clock)
++                or lib.stepcompress_set_last_position(sc, base_clock, position)):
++                raise HomingError("Could not initialize local step compression")
++        wire.send(*reset)
++        axis_r, accel_t, cruise_t, cruise_v = calc_move_time(
++            distance, speed, home.plan.acceleration)
++        xr, yr = (axis_r, 0.) if home.plan.axis == 'x' else (0., axis_r)
++        lib.trapq_append(self.trapq, start, accel_t, cruise_t, accel_t,
++                         0., 0., 0., xr, yr, 0., 0., cruise_v,
++                         home.plan.acceleration)
++        self.start = start
++        self.end = start + 2. * accel_t + cruise_t
++        self.last = start
++
++    def step_until(self, trigger):
++        loop = self.home.loop
++        now = loop.monotonic()
++        while now < self.end and not (trigger and trigger.ready.test()):
++            self.home.check_alive()
++            horizon = min(self.end, max(self.start, now + MOVE_LEAD))
++            if horizon > self.last:
++                if self.lib.steppersyncmgr_gen_steps(
++                    self.manager, horizon, horizon, self.start
++                ) != self.ffi.NULL:
++                    raise HomingError("Local step generation failed")
++                self.last = horizon
++            wake = min(self.end, now + MOVE_UPDATE)
++            if trigger:
++                trigger.ready.wait(wake)
++                now = loop.monotonic()
++            else:
++                now = loop.pause(wake)
++
++    def at_trigger(self, eventtime):
++        clock = self.main.clock(eventtime)
++        return [self.lib.stepcompress_find_past_position(sc, clock)
++                for sc in self.compressors]
++
++    def close(self):
++        # The caller waits for the hardware to discard any late step blocks.
++        self.ffi.release(self.manager)
++
++
++class LocalHoming:
++    def __init__(self, main_serial, head_serial, plan, check_alive):
++        self.plan = plan
++        self.check_alive = check_alive
++        self.main, self.head = Wire(main_serial), Wire(head_serial)
++        self.loop = self.main.loop
++        self.ffi, self.lib = chelper.get_ffi()
++
++    def endstop_state(self):
++        oid = self.plan.endstop_oid
++        return self.head.query("endstop_query_state oid=%d" % oid,
++                               "endstop_state", oid)
++
++    def positions(self):
++        positions = []
++        for motor in self.plan.motors:
++            reply = self.main.query("stepper_get_position oid=%d" % motor.oid,
++                                    "stepper_position", motor.oid)
++            positions.append(-reply['pos'] if motor.inverted else reply['pos'])
++        return positions
++
++    def move(self, distance, speed, stop_at_endstop):
++        self.check_alive()
++        self.main.refresh_clock()
++        if stop_at_endstop:
++            self.head.refresh_clock()
++        before = self.positions()
++        start = self.loop.monotonic() + .300
++        trigger = Trigger(self) if stop_at_endstop else None
++        motion = Motion(self, start, distance, speed, before)
++        try:
++            if trigger:
++                trigger.arm(speed, start)
++            motion.step_until(trigger)
++            self.check_alive()
++            hit = trigger and trigger.ready.test()
++            trigger_time = None
++            if trigger:
++                trigger_time = trigger.finish(hit, self.loop.monotonic())
++            # No motion remains active after trsync. Wait for any commands
++            # already staged before the trigger before resetting either motor.
++            self.loop.pause(max(self.loop.monotonic(), motion.last) + .080)
++            self.check_alive()
++            stopped = self.positions()
++            detected = motion.at_trigger(trigger_time) if hit else None
++            return before, detected, stopped
++        finally:
++            if trigger:
++                trigger.close()
++            motion.close()
++
++    def run(self):
++        plan = self.plan
++        logging.info("Local %s homing: approach", plan.axis.upper())
++        self.move(plan.direction * plan.travel, plan.speed, True)
++        logging.info("Local %s homing: retract", plan.axis.upper())
++        self.move(-plan.direction * plan.retract, plan.retract_speed, False)
++        if self.endstop_state()['pin_value'] == plan.endstop_value:
++            raise HomingError("Endstop stayed triggered after retract")
++        logging.info("Local %s homing: slow approach", plan.axis.upper())
++        before, trigger, stopped = self.move(
++            plan.direction * min(plan.travel, 2. * plan.retract),
++            plan.second_speed, True)
++        if any(a == b for a, b in zip(before, trigger)):
++            raise HomingError("Endstop triggered before the slow approach moved")
++        return {'trigger': trigger, 'stopped': stopped}
+diff --git a/klippy/extras/ad5m_homing.py b/klippy/extras/ad5m_homing.py
+new file mode 100644
+index 00000000..dbe6438c
+--- /dev/null
++++ b/klippy/extras/ad5m_homing.py
+@@ -0,0 +1,158 @@
++# This file may be distributed under the terms of the GNU GPLv3 license.
++"""Hand X/Y homing to the AD5M Allwinner and reconcile CoreXY position."""
++import errno
++import json
++import socket
++
++from ad5m_local_homing import HomingPlan, MAX_HOMING_ACCEL
++
++
++class AD5MHoming:
++    def __init__(self, config):
++        self.printer = config.get_printer()
++        self.reactor = self.printer.get_reactor()
++        self.address = config.get('address')
++        self.port = config.getint('port', 7122, minval=1, maxval=65535)
++
++    def _poll(self, deadline):
++        if self.printer.is_shutdown():
++            raise OSError("Klippy shut down while local homing was active")
++        now = self.reactor.monotonic()
++        if now >= deadline:
++            raise TimeoutError("Timed out waiting for the AD5M homing bridge")
++        self.reactor.pause(min(deadline, now + .02))
++
++    def _ask(self, request):
++        plan = HomingPlan.from_request(request)
++        allowed = (plan.travel / plan.speed + plan.retract / plan.retract_speed
++                   + min(plan.travel, 2. * plan.retract) / plan.second_speed
++                   + 8.)
++        payload = json.dumps(request).encode() + b'\n'
++        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as conn:
++            conn.setblocking(False)
++            conn.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
++            deadline = self.reactor.monotonic() + 3.
++            result = conn.connect_ex((self.address, self.port))
++            if result not in (0, errno.EINPROGRESS):
++                raise OSError(result, "Could not connect to the AD5M homing bridge")
++            while result:
++                self._poll(deadline)
++                result = conn.getsockopt(socket.SOL_SOCKET, socket.SO_ERROR)
++                if result:
++                    raise OSError(result, "Could not connect to the AD5M homing bridge")
++                try:
++                    conn.getpeername()
++                except OSError as exc:
++                    if exc.errno != errno.ENOTCONN:
++                        raise
++                    result = errno.EINPROGRESS
++            while payload:
++                try:
++                    sent = conn.send(payload)
++                    if not sent:
++                        raise OSError("AD5M homing connection closed")
++                    payload = payload[sent:]
++                except BlockingIOError:
++                    self._poll(deadline)
++
++            deadline = self.reactor.monotonic() + allowed
++            output = bytearray()
++            while b'\n' not in output:
++                try:
++                    response = conn.recv(1024)
++                except BlockingIOError:
++                    self._poll(deadline)
++                    continue
++                if not response:
++                    raise OSError("AD5M homing connection closed unexpectedly")
++                output.extend(response)
++                if len(output) > 1024:
++                    raise ValueError("Invalid AD5M homing reply")
++        reply = json.loads(output)
++        if 'error' in reply:
++            raise ValueError(reply['error'])
++        return [self._positions(reply[key]) for key in ('trigger', 'stopped')]
++
++    def _positions(self, values):
++        if (type(values) is not list or len(values) != 2
++            or any(type(val) is not int or not -(1 << 31) <= val < (1 << 31)
++                   for val in values)):
++            raise ValueError("Invalid AD5M homing step counts")
++        return values
++
++    def home_axis(self, homing, kinematics, axis, rail, forcepos, homepos):
++        printer, toolhead = self.printer, homing.toolhead
++        steppers = [rail.get_steppers()[0] for rail in kinematics.rails[:2]]
++        endstops = rail.get_endstops()
++        if len(endstops) != 1 or any(len(r.get_steppers()) != 1
++                                     for r in kinematics.rails[:2]):
++            raise printer.command_error("Local AD5M homing requires two CoreXY motors and a single endstop")
++        endstop, _ = endstops[0]
++        main = steppers[0].get_mcu()
++        head = endstop.get_mcu()
++        if (steppers[1].get_mcu() is not main or head is main
++            or main.get_name() != 'mcu' or head.get_name() != 'eboard'):
++            raise printer.command_error("Local AD5M homing requires mainboard motors and toolhead endstops")
++        endstop_oid, endstop_value, trsyncs = endstop.get_ad5m_homing_ids()
++        info = rail.get_homing_info()
++        request = dict(
++            axis='xy'[axis], direction=1 if info.positive_dir else -1,
++            endstop_oid=endstop_oid, endstop_value=endstop_value,
++            main_trsync_oid=trsyncs[main], eboard_trsync_oid=trsyncs[head],
++            motors=[dict(oid=s.get_oid(), step_distance=s.get_step_dist(),
++                         inverted=bool(s.get_dir_inverted()[0])) for s in steppers],
++            travel=abs(homepos[axis] - forcepos[axis]), speed=info.speed,
++            retract=info.retract_dist, retract_speed=info.retract_speed,
++            second_speed=info.second_homing_speed,
++            acceleration=min(toolhead.get_max_velocity()[1], MAX_HOMING_ACCEL),
++        )
++        printer.send_event("homing:home_rails_begin", homing, [rail])
++        kinematics.clear_homing_state("xy"[axis])
++        try:
++            # Klippy retains heater, fan and enable control while the bridge
++            # owns the two CoreXY motors' step and direction commands.
++            stepper_enable = printer.lookup_object('stepper_enable')
++            print_time = toolhead.get_last_move_time()
++            for motor in steppers:
++                stepper_enable.lookup_enable(motor.get_name()).motor_enable(
++                    print_time)
++            toolhead.dwell(.100)
++            toolhead.wait_moves()
++            trigger, stopped = self._ask(request)
++            self._reconcile(homing, kinematics, axis, rail, homepos, steppers,
++                            trigger, stopped)
++        except (OSError, ValueError, TypeError, KeyError) as exc:
++            kinematics.clear_homing_state("xy")
++            raise printer.command_error("AD5M local homing failed: %s" % exc)
++        except Exception:
++            kinematics.clear_homing_state("xy")
++            raise
++
++    def _reconcile(self, homing, kinematics, axis, rail, homepos, steppers,
++                   trigger, stopped):
++        toolhead = homing.toolhead
++        offset_a, offset_b = [
++            (end - hit) * motor.get_step_dist()
++            for motor, hit, end in zip(steppers, trigger, stopped)]
++        newpos = toolhead.get_position()
++        newpos[axis] = homepos[axis]
++        newpos[0] += .5 * (offset_a + offset_b)
++        newpos[1] += .5 * (offset_a - offset_b)
++        for motor, position in zip(steppers, stopped):
++            motor.note_homing_end(expected_position=position)
++        toolhead.set_position(newpos, homing_axes='xy'[axis])
++        homing.trigger_mcu_pos = dict(zip((s.get_name() for s in steppers),
++                                         trigger))
++        homing.adjust_pos = {}
++        self.printer.send_event("homing:home_rails_end", homing, [rail])
++        if homing.adjust_pos:
++            positions = {
++                s.get_name(): s.get_commanded_position()
++                + homing.adjust_pos.get(s.get_name(), 0.)
++                for s in kinematics.get_steppers()}
++            newpos[axis] = kinematics.calc_position(positions)[axis]
++            toolhead.set_position(newpos)
++
++
++def load_config(config):
++    return AD5MHoming(config)
+diff --git a/klippy/kinematics/corexy.py b/klippy/kinematics/corexy.py
+index a7659acd..5a80e89d 100644
+--- a/klippy/kinematics/corexy.py
++++ b/klippy/kinematics/corexy.py
+@@ -30,6 +30,10 @@ class CoreXYKinematics:
+         ranges = [r.get_range() for r in self.rails]
+         self.axes_min = toolhead.Coord([r[0] for r in ranges])
+         self.axes_max = toolhead.Coord([r[1] for r in ranges])
++        self.ad5m_homing = None
++        if config.has_section('ad5m_homing'):
++            self.ad5m_homing = config.get_printer().load_object(config,
++                                                               'ad5m_homing')
+     def get_steppers(self):
+         return [s for rail in self.rails for s in rail.get_steppers()]
+     def calc_position(self, stepper_positions):
+@@ -59,7 +63,11 @@ class CoreXYKinematics:
+             else:
+                 forcepos[axis] += 1.5 * (position_max - hi.position_endstop)
+             # Perform homing
+-            homing_state.home_rails([rail], forcepos, homepos)
++            if self.ad5m_homing is not None and axis in (0, 1):
++                self.ad5m_homing.home_axis(homing_state, self, axis, rail,
++                                           forcepos, homepos)
++            else:
++                homing_state.home_rails([rail], forcepos, homepos)
+     def _check_endstops(self, move):
+         end_pos = move.end_pos
+         for i in (0, 1, 2):
+diff --git a/klippy/mcu.py b/klippy/mcu.py
+index ee3b9e29..71e89c4e 100644
+--- a/klippy/mcu.py
++++ b/klippy/mcu.py
+@@ -295,6 +295,8 @@ class TriggerDispatch:
+         return self._trsyncs[0].get_oid()
+     def get_command_queue(self):
+         return self._trsyncs[0].get_command_queue()
++    def get_mcu_oids(self):
++        return {ts.get_mcu(): ts.get_oid() for ts in self._trsyncs}
+     def add_stepper(self, stepper):
+         trsyncs = {trsync.get_mcu(): trsync for trsync in self._trsyncs}
+         trsync = trsyncs.get(stepper.get_mcu())
+@@ -359,6 +361,8 @@ class MCU_endstop:
+         self._dispatch.add_stepper(stepper)
+     def get_steppers(self):
+         return self._dispatch.get_steppers()
++    def get_ad5m_homing_ids(self):
++        return self._oid, 1 ^ self._invert, self._dispatch.get_mcu_oids()
+     def _build_config(self):
+         # Setup config
+         self._mcu.add_config_cmd("config_endstop oid=%d pin=%s pull_up=%d"
+diff --git a/klippy/stepper.py b/klippy/stepper.py
+index 538a5e82..718c2836 100644
+--- a/klippy/stepper.py
++++ b/klippy/stepper.py
+@@ -201,14 +201,16 @@ class MCU_stepper:
+         self.set_trapq(self._trapq)
+         self._set_mcu_position(mcu_pos)
+         return old_sk
+-    def note_homing_end(self):
++    def note_homing_end(self, expected_position=None):
+         ffi_main, ffi_lib = chelper.get_ffi()
+         ret = ffi_lib.stepcompress_reset(self._stepqueue, 0)
+         if ret:
+             raise error("Internal error in stepcompress")
+         data = (self._reset_cmd_tag, self._oid, 0)
+         ffi_lib.syncemitter_queue_msg(self._syncemitter, 0, data, len(data))
+-        self._query_mcu_position()
++        position = self._query_mcu_position()
++        if expected_position is not None and position != expected_position:
++            raise error("MCU position changed after local homing")
+     def _query_mcu_position(self):
+         if self._mcu.is_fileoutput():
+             return
+@@ -225,6 +227,7 @@ class MCU_stepper:
+             raise error("Internal error in stepcompress")
+         self._set_mcu_position(last_pos)
+         self._mcu.get_printer().send_event("stepper:sync_mcu_position", self)
++        return last_pos
+     def get_trapq(self):
+         return self._trapq
+     def set_trapq(self, tq):

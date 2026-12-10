@@ -1,4 +1,8 @@
 // Test-only virtual GPIO for the native Linux MCU. Never opens a GPIO device.
+#include <fcntl.h>
+#include <stdlib.h>
+#include <sys/mman.h>
+#include <unistd.h>
 #include "command.h"
 #include "gpio.h"
 #include "sched.h"
@@ -9,7 +13,26 @@ struct gpio_line {
     uint8_t value;
 };
 
-static struct gpio_line pins[16];
+static struct gpio_line private_pins[16];
+static struct gpio_line *pins = private_pins;
+
+void
+test_gpio_init(void)
+{
+    const char *path = getenv("KLIPPER_TEST_GPIO_FILE");
+    if (!path)
+        return;
+    int fd = open(path, O_RDWR);
+    if (fd < 0)
+        exit(1);
+    void *mapped = mmap(NULL, sizeof(private_pins), PROT_READ | PROT_WRITE,
+                        MAP_SHARED, fd, 0);
+    close(fd);
+    if (mapped == MAP_FAILED)
+        exit(1);
+    pins = mapped;
+}
+DECL_INIT(test_gpio_init);
 
 struct gpio_out
 gpio_out_setup(uint32_t pin, uint8_t value)

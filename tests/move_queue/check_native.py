@@ -13,9 +13,9 @@ import time
 
 
 @contextmanager
-def running(command, logfile):
+def running(command, logfile, **kwargs):
     with logfile.open("wb") as log, subprocess.Popen(
-        command, stdout=log, stderr=subprocess.STDOUT
+        command, stdout=log, stderr=subprocess.STDOUT, **kwargs
     ) as proc:
         try:
             yield proc

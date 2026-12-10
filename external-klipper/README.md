@@ -4,8 +4,9 @@ This branch pins Klipper 0.14 at upstream commit
 `716ec7c2d468b5eb402028cba7104afe3033db10` (`v0.14.0-11`).
 The patch series under `patches/` carries forward the 5M mainboard and
 toolhead support, the Flashforge load cell and TVOC drivers, and move-slot
-release reporting. The legacy USB installer build remains in the root of the
-repository. The external build is under development.
+release reporting. It adds an Allwinner bridge for both MCU UARTs and moves
+the entire X/Y homing sequence into that bridge. The legacy USB installer
+build remains in the root of the repository.
 
 ## Build Klippy and the MCU images
 
@@ -25,9 +26,55 @@ Set `CROSS_PREFIX` if the Arm tools are outside `PATH`. The build produces
 `klipper.bin` and `klipper.hex` in both `firmware/mainboard/` and
 `firmware/eboard/`. The mainboard application starts at `0x08000000`.
 The toolhead application starts at `0x08010000`, after the factory bootloader.
-Use these outputs for development and testing. An external-mode printer
-installation still requires local X/Y homing support and validation on the
-printer.
+The mod's flasher uses the mainboard's `klipper.bin` and the toolhead's
+`klipper.hex`. This branch has been exercised with simulated MCUs and needs
+timing and motion validation on a physical printer before use for printing.
+
+## Prepare the two Linux systems
+
+Generate a 5M configuration and data directory on Ubuntu. Replace the
+example values with the printer's and Ryzen host's wired IPv4 addresses.
+
+```sh
+printer_ip=10.0.1.238
+ryzen_ip=10.0.1.20
+printer_data="$workspace/printer_data"
+python3 external-klipper/prepare-printer-config.py "$printer_ip" "$printer_data"
+
+CROSS_CC=/path/to/sdk/bin/arm-buildroot-linux-gnueabihf-gcc \
+    external-klipper/build-allwinner.sh "$workspace/klipper" "$workspace/allwinner"
+```
+
+The Ubuntu configuration retains the base machine settings, load cell,
+start/end and filament macros, and enables 16-slot reports on the
+mainboard. It uses Ubuntu for G-code and persistent variables. The printer's
+local audio calls are silent in this configuration. Screen brightness, mod
+removal, and embedded OS shutdown belong to the printer's system.
+
+The archive in `allwinner/ad5m-allwinner-bridge.tar.gz` includes the bridge
+and an ARM C helper built against the existing mod's SDK. Extract it inside
+the mod's chroot, for example at `/opt/ad5m-bridge`. Once both MCUs are on the
+matching firmware and the on-printer Klippy service has been stopped, run
+the bridge inside that chroot using the mod's Python environment.
+
+```sh
+/usr/bin/python3 /opt/ad5m-bridge/klippy/ad5m_bridge.py \
+    --bind "$printer_ip" --host "$ryzen_ip" \
+    --uart /dev/ttyS5 7120 --uart /dev/ttyS1 7121 --home-port 7122
+```
+
+Start the host using the configuration and Unix socket on Ubuntu.
+
+```sh
+"$workspace/venv/bin/python" "$workspace/klipper/klippy/klippy.py" \
+    "$printer_data/config/printer.cfg" \
+    -l "$printer_data/logs/klippy.log" -a "$printer_data/comms/klippy.sock"
+```
+
+The Ethernet listeners accept the specified host address on a trusted
+wired network. If the bridge detects a lost Klippy link it shuts down
+both MCUs and exits. The current development setup uses a printer power
+cycle and bridge restart after that shutdown.
 
 ## Verify slot reporting without printer hardware
 
@@ -47,6 +94,8 @@ homing-trigger cleanup, shutdown cleanup, and the first step command in the
 Klippy report. `host_move_commands` includes the first step command even
 when its clock is zero. `host_heap_insertions` still reports how many entries
 the existing queue predictor recorded. These counters serve as diagnostics.
+The MCU's counts also include the steps the Allwinner queued during local
+homing, while the host counters cover the commands queued by Klippy.
 
 ## Verify the Ethernet transport
 
@@ -63,3 +112,15 @@ The test sends motion to the simulated mainboard, reads its move-slot
 reports on Klippy, and confirms both simulated MCUs enter shutdown when
 Klippy disconnects. This test uses TCP loopback on Ubuntu. It does not
 measure the bridge's timing or throughput on the Allwinner.
+
+## Verify local X/Y homing
+
+```sh
+"$workspace/venv/bin/python" tests/external_klipper/check_homing.py "$workspace/klipper"
+```
+
+The test drives the simulated endstop inputs outside Klippy. It suspends
+Klippy during X homing and observes the complete approach, retract and
+second approach on the bridge. It then resumes Klippy, homes Y, and jogs
+both axes. A stuck-switch test checks that a failed home leaves the axis
+unhomed and shuts down the links.
