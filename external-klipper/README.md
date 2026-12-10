@@ -95,6 +95,39 @@ To return to the installed mode, stop the bridge and run
 sequence also checks the installed mode's MCU version against the version
 marker and restores the installed firmware when they differ.
 
+## Check homing on the printer
+
+For the cold bench check, open Klippy's console on Ubuntu after the
+bridge and host are ready.
+
+```sh
+"$workspace/venv/bin/python" "$workspace/klipper/scripts/whconsole.py" \
+    "$printer_data/comms/klippy.sock"
+```
+
+Read both MCU versions, the endstop states, and the heater targets before
+commanding motion.
+
+```json
+{"id":1,"method":"objects/query","params":{"objects":{"mcu":["mcu_version","move_queue"],"mcu eboard":["mcu_version"],"extruder":["target"],"heater_bed":["target"]}}}
+{"id":2,"method":"query_endstops/status"}
+```
+
+With the build plate cleared and both heater targets at zero, run the
+configured `G28` sequence and sample the host state again.
+
+```json
+{"id":3,"method":"gcode/script","params":{"script":"G28\nM400"}}
+{"id":4,"method":"objects/query","params":{"objects":{"toolhead":["homed_axes","position"],"mcu":["move_queue"]}}}
+```
+
+The 5M configuration homes Z first, then X and Y, and parks at
+`X105 Y105 Z210`. The Allwinner log should show the approach, retract,
+slow approach, and completion for each of X and Y. On Ubuntu, verify that
+Klippy reports `xyz` homed and that `mcu.move_queue.freed` increased. Keep
+both logs for the bench result. The bridge log confirms that the endstop
+sequence ran on the Allwinner.
+
 ## Verify slot reporting without printer hardware
 
 Use the prepared Klipper source in the disposable workspace above. The
@@ -164,7 +197,13 @@ printf '\nDECL_CONSTANT("SERIAL_BAUD", 230400);\nDECL_CONSTANT("RECEIVE_WINDOW",
 make -C "$workspace/klipper" OUT=out-linux/ KCONFIG_CONFIG="$workspace/linux.config"
 "$workspace/venv/bin/python" tests/external_klipper/check_homing.py \
     "$workspace/klipper" --paced-uart
+"$workspace/venv/bin/python" tests/external_klipper/check_queue_load.py \
+    "$workspace/klipper"
 ```
+
+The queue-load test enqueues timed GPIO commands over the paced bridge to
+fill 1,008 of 1,024 simulator slots. It waits for a 16-slot release report
+before refilling those slots and checks that all 1,024 commands drain.
 
 The same homing test has also passed with the cross-built bridge and
 Buildroot's ARM Python and libraries under Cortex-A7 QEMU user emulation.
