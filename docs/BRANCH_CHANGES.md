@@ -1,6 +1,6 @@
 # Adventurer 5M firmware changes
 
-The verified KlipperScreen build is `v00.06-beta-6-g3339428`. It improves filament runout recovery, protects the existing installation during upgrades, and reduces memory use in several operations. The branch builds on the [upstream Klipper Mod v00.06-beta release](https://github.com/xblax/flashforge_ad5m_klipper_mod/releases/tag/v00.06-beta).
+The slot-reporting KlipperScreen build `v00.06-beta-ghlhub.1-4-g7c84264` adds mainboard move queue diagnostics to the GhlHub stability build `v00.06-beta-6-g3339428`. It inherits filament runout recovery, installer hardening, and memory reductions. [Slot-reporting prerelease](https://github.com/GhlHub/flashforge_ad5m_klipper_mod/releases/tag/v00.06-beta-ghlhub.1-slot-report1) · [Upstream base release](https://github.com/xblax/flashforge_ad5m_klipper_mod/releases/tag/v00.06-beta)
 
 ## Filament runout
 
@@ -17,6 +17,6 @@ The verified KlipperScreen build is `v00.06-beta-6-g3339428`. It improves filame
 
 A virtual printer test confirmed that Load waited at 219 °C and fed filament once at the 220 °C target. A GTK test verified that the temperature display updated during reheating. The packaged ARM runtime passed installer staging and preserved all 251 print history records in the migration test.
 
-A separate move-queue prototype tested reports batched after 8 or 16 slot releases and corrected the diagnostic count for the first step command. Credit enforcement remains experimental and outside the installer. See the [move queue notes](MOVE_QUEUE.md) for the original algorithm and prototype results.
+The installer enables mainboard reports after every 16 slot releases and includes an explicit diagnostic count for the first step command. It uses the original timing-based scheduler and 1,024-slot pool. An Adventurer 5M completed an 11-minute print with a peak of 1,014 occupied slots. [Move queue notes and test results](MOVE_QUEUE.md)
 
 Runout recovery on the physical printer is still pending for this build. See the [installation and upgrade guide](INSTALL.md).

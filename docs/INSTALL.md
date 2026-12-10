@@ -8,7 +8,7 @@ Klipper Mod for the AD5M is designed to be fully removable and not break any fun
 
 ## Installation
 
-The [GhlHub `v00.06-beta-ghlhub.1` release](https://github.com/GhlHub/flashforge_ad5m_klipper_mod/releases/tag/v00.06-beta-ghlhub.1) contains this fork’s KlipperScreen installer for the Adventurer 5M and its SHA-256 checksum. The package contains build `v00.06-beta-6-g3339428`. See the [branch changes](BRANCH_CHANGES.md) for details and the [upstream releases](https://github.com/xblax/flashforge_ad5m_klipper_mod/releases) for builds from the original project.
+The GhlHub `v00.06-beta-ghlhub.1-slot-report1` prerelease contains the Adventurer 5M KlipperScreen installer and its SHA-256 checksum. The printer reports the tested build ID `v00.06-beta-ghlhub.1-4-g7c84264`. The [stability release](https://github.com/GhlHub/flashforge_ad5m_klipper_mod/releases/tag/v00.06-beta-ghlhub.1) remains available. [Slot-reporting prerelease](https://github.com/GhlHub/flashforge_ad5m_klipper_mod/releases/tag/v00.06-beta-ghlhub.1-slot-report1) · [Branch changes](BRANCH_CHANGES.md)
 
 The mod uses the same installation mechanism as the stock software.
 
@@ -34,6 +34,8 @@ The Klipper Mod installer has a mechanism to install custom files from USB flash
 
 This mechanism can also be used to overwrite default config files. Check the [Linux](LINUX.md) documentation page for more info about the file system layout.
 
+If you restore an existing printer configuration, keep `move_queue_report_batch: 16` in its `[mcu]` section to enable mainboard reporting. The `[mcu eboard]` section defaults to reporting disabled. [Move queue notes](MOVE_QUEUE.md)
+
 ### Initial Network Setup
 
 If no custom configuration is provided the mod is pre-configured for DHCP only. Connect the printer via Ethernet and use your home router web interface to find the IP that was auto-assigned to the printer.
@@ -58,7 +60,7 @@ To remove all persistent files, [Uninstall](UNINSTALL.md) the mod before re-inst
 > [!WARNING]
 > If you have important files like custom printer configs make sure to create a backup before updating. You can use the custom file installation mechanism to re-install them from the USB drive.
 
-The installer requires 512 MiB of free space with the previous system still in place. It will stage and check the new files before switching systems. The previous system is retained as `/data/.klipper_mod/chroot.previous`. The old root filesystem alone does not restore a matching MCU firmware or the shared data. Keep a separate backup and a known working recovery package. After verifying the upgrade and saving the rollback copy elsewhere, remove that copy from the printer before attempting another update.
+The installer requires 512 MiB of free space with the previous system still in place. It will stage and check the new files before switching systems. The previous system is retained as `/data/.klipper_mod/chroot.previous`. Keep a separate backup and a known working recovery package for the matching MCU firmware and shared data. Before another update, archive the existing rollback directory under a different path so the installer can retain the currently running system in `chroot.previous`.
 
 ## Dual Boot
 
