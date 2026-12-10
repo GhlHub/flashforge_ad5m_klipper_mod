@@ -18,8 +18,9 @@ else
 fi
 
 # firmware of klipper mod
-MOD_MAINBOARD_MCU_FW="$MOD_ROOT/opt/klipper/firmware/mainboard.bin"
-MOD_EBOARD_MCU_FW="$MOD_ROOT/opt/klipper/firmware/eboard.hex"
+MOD_KLIPPER_DIR=${AD5M_KLIPPER_DIR:-"$MOD_ROOT/opt/klipper"}
+MOD_MAINBOARD_MCU_FW="$MOD_KLIPPER_DIR/firmware/mainboard.bin"
+MOD_EBOARD_MCU_FW="$MOD_KLIPPER_DIR/firmware/eboard.hex"
 
 # stock flashforge firmware
 STOCK_MAINBOARD_MCU_FW="$STOCK_ROOT/opt/PROGRAM/control/2.2.3/Mainboard-20230831.bin"
@@ -27,7 +28,7 @@ STOCK_EBOARD_MCU_FW="$STOCK_ROOT/opt/PROGRAM/control/2.2.3/Eboard-20231012.hex"
 
 # note: mcu version file ist kept across klipper mod installs
 CURRENT_MCU_VERSION=$(cat "$CURRENT_MCU_VERSION_FILE" 2> /dev/null | tr -d '\n')
-MOD_KLIPPER_VERSION=$(cat "${MOD_ROOT}/opt/klipper/klippy/.version" 2>/dev/null)
+MOD_KLIPPER_VERSION=$(cat "$MOD_KLIPPER_DIR/klippy/.version" 2>/dev/null)
 KLIPPER_PID_FILE="/run/klipper.pid"
 
 update_mainboard_mcu()

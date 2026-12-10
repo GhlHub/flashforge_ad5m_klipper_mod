@@ -37,7 +37,7 @@ example values with the printer's and Ryzen host's wired IPv4 addresses.
 
 ```sh
 printer_ip=10.0.1.238
-ryzen_ip=10.0.1.20
+ryzen_ip=10.0.1.24
 printer_data="$workspace/printer_data"
 python3 external-klipper/prepare-printer-config.py "$printer_ip" "$printer_data"
 
@@ -51,11 +51,22 @@ mainboard. It uses Ubuntu for G-code and persistent variables. The printer's
 local audio calls are silent in this configuration. Screen brightness, mod
 removal, and embedded OS shutdown belong to the printer's system.
 
-The archive in `allwinner/ad5m-allwinner-bridge.tar.gz` includes the bridge
-and an ARM C helper built against the existing mod's SDK. Extract it inside
-the mod's chroot, for example at `/opt/ad5m-bridge`. Once both MCUs are on the
-matching firmware and the on-printer Klippy service has been stopped, run
-the bridge inside that chroot using the mod's Python environment.
+The archive in `allwinner/ad5m-allwinner-bridge.tar.gz` includes the bridge,
+an ARM C helper built against the existing mod's SDK, and the mod flasher.
+Extract it inside the mod chroot at `/opt/ad5m-bridge`. Stage the built
+mainboard binary as `/opt/ad5m-bridge/firmware/mainboard.bin` and the
+toolhead Intel HEX file as `/opt/ad5m-bridge/firmware/eboard.hex`.
+
+For a supervised bench run, wait for the printer to finish its job, stop
+the on-printer Klippy service, and flash the staged MCU images.
+
+```sh
+/etc/init.d/S60klipper stop
+AD5M_KLIPPER_DIR=/opt/ad5m-bridge /opt/ad5m-bridge/update-mcus.sh update
+```
+
+After the flasher reports success on both boards, run the bridge in the
+mod chroot using its Python environment.
 
 ```sh
 /usr/bin/python3 /opt/ad5m-bridge/klippy/ad5m_bridge.py \
@@ -73,8 +84,16 @@ Start the host using the configuration and Unix socket on Ubuntu.
 
 The Ethernet listeners accept the specified host address on a trusted
 wired network. If the bridge detects a lost Klippy link it shuts down
-both MCUs and exits. The current development setup uses a printer power
-cycle and bridge restart after that shutdown.
+both MCUs and exits. Restart the bridge with `--reset-mcus` to recover
+without power cycling. The bridge confirms both MCU shutdowns, resets the
+boards, and verifies their fresh configuration before it opens the TCP
+listeners. Restart Klippy and home the printer again before resuming motion.
+
+To return to the installed mode, stop the bridge and run
+`/usr/libexec/mcu_update.sh update` followed by
+`/etc/init.d/S60klipper start` inside the mod chroot. The normal boot
+sequence also checks the installed mode's MCU version against the version
+marker and restores the installed firmware when they differ.
 
 ## Verify slot reporting without printer hardware
 
@@ -110,8 +129,9 @@ The Allwinner-side bridge owns the physical UART sessions and uses each
 MCU's acknowledgment before advancing the corresponding Ethernet session.
 The test sends motion to the simulated mainboard, reads its move-slot
 reports on Klippy, and confirms both simulated MCUs enter shutdown when
-Klippy disconnects. This test uses TCP loopback on Ubuntu. It does not
-measure the bridge's timing or throughput on the Allwinner.
+Klippy disconnects. It then tests that `--reset-mcus` allows a new Klippy
+instance to reconnect and move again. These tests use TCP loopback on
+Ubuntu.
 
 ## Verify local X/Y homing
 
@@ -124,3 +144,8 @@ Klippy during X homing and observes the complete approach, retract and
 second approach on the bridge. It then resumes Klippy, homes Y, and jogs
 both axes. A stuck-switch test checks that a failed home leaves the axis
 unhomed and shuts down the links.
+
+The same homing test has also passed with the cross-built bridge and
+Buildroot's ARM Python and libraries under Cortex-A7 QEMU user emulation.
+Physical UART timing and homing repeatability still need measurement on
+the printer.

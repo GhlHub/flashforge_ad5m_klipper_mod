@@ -12,6 +12,7 @@ git -C "$source" cat-file -e HEAD:klippy/ad5m_bridge.py
 git -C "$source" cat-file -e HEAD:klippy/ad5m_local_homing.py
 mkdir -- "$2"
 out=$(CDPATH= cd -- "$2" && pwd)
+here=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 
 git -C "$source" archive --output="$out/source.tar" HEAD klippy COPYING
 tar -xf "$out/source.tar" -C "$out"
@@ -22,4 +23,6 @@ rm -- "$out/source.tar"
         -fno-use-linker-plugin -pthread -o c_helper.so ./*.c -lm
 )
 git -C "$source" describe --always --tags --long > "$out/klippy/.version"
-tar -czf "$out/ad5m-allwinner-bridge.tar.gz" -C "$out" klippy COPYING
+install -m 0755 "$here/../build_overlays/common/usr/libexec/mcu_update.sh" \
+    "$out/update-mcus.sh"
+tar -czf "$out/ad5m-allwinner-bridge.tar.gz" -C "$out" klippy COPYING update-mcus.sh

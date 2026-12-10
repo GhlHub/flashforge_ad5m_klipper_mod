@@ -1,0 +1,113 @@
+From db07c8f8a506f97c523892bbd4072e92d766d519 Mon Sep 17 00:00:00 2001
+From: Codex <codex@localhost>
+Date: Thu, 10 Dec 2026 08:18:46 -0800
+Subject: [PATCH] Reset both bridged MCUs on an explicit bridge restart
+
+---
+ klippy/ad5m_bridge.py | 71 +++++++++++++++++++++++++++++++++++--------
+ 1 file changed, 59 insertions(+), 12 deletions(-)
+
+diff --git a/klippy/ad5m_bridge.py b/klippy/ad5m_bridge.py
+index dbdfe5fe..20ecd686 100644
+--- a/klippy/ad5m_bridge.py
++++ b/klippy/ad5m_bridge.py
+@@ -370,6 +370,56 @@ class HomingServer:
+             self.listener_handler = None
+ 
+ 
++def connect_mcus(loop, uart, test_pipe, serials):
++    ready = []
++    for path, port in uart:
++        serial = BridgeSerial(loop, mcu_name=path)
++        serials.append(serial)
++        if test_pipe:
++            serial.connect_pipe(path)
++        else:
++            serial.connect_uart(path, 230400)
++        ready.append((serial, int(port)))
++    return ready
++
++
++def reset_mcus(loop, uart, test_pipe, serials):
++    # Validate the board dictionaries before shutting down or resetting either
++    # board. The Linux test firmware uses config_reset instead of reset.
++    peers = []
++    for serial in serials:
++        wire = ad5m_local_homing.Wire(serial)
++        reset = 'reset' if 'reset' in wire.parser.messages_by_name else 'config_reset'
++        wire.parser.lookup_command(reset)
++        peers.append((wire, reset))
++    for wire, _ in peers:
++        wire.send('emergency_stop')
++    # A firmware shutdown can abandon other commands in the same block.
++    loop.pause(loop.monotonic() + .05)
++    for wire, _ in peers:
++        if not wire.query('get_config', 'config')['is_shutdown']:
++            raise serialhdl.error("%s did not confirm shutdown" % wire.serial.mcu_name)
++
++    logging.info("Resetting both MCUs")
++    for wire, reset in peers:
++        wire.send(reset)
++    # Reset is terminal for the MCU's current wire session. Discard the old
++    # sequenced queues before opening either Ethernet listener.
++    loop.pause(loop.monotonic() + .10)
++    for serial in serials:
++        serial.disconnect()
++    serials.clear()
++    loop.pause(loop.monotonic() + .25)
++    ready = connect_mcus(loop, uart, test_pipe, serials)
++    for serial, _ in ready:
++        state = ad5m_local_homing.Wire(serial).query('get_config', 'config')
++        if state['is_config'] or state['is_shutdown']:
++            raise serialhdl.error("%s did not return with a fresh configuration"
++                                  % serial.mcu_name)
++    logging.info("Both MCU resets confirmed")
++    return ready
++
++
+ def main():
+     parser = argparse.ArgumentParser(description=__doc__)
+     parser.add_argument('--bind', required=True, help='Allwinner IPv4 address')
+@@ -378,10 +428,12 @@ def main():
+                         metavar=('DEVICE', 'PORT'))
+     parser.add_argument('--home-port', type=int,
+                         help='Local homing port, with mainboard UART listed first')
++    parser.add_argument('--reset-mcus', action='store_true',
++                        help='Stop and reset both MCUs before opening the listeners')
+     parser.add_argument('--test-pipe', action='store_true')
+     args = parser.parse_args()
+-    if args.home_port is not None and len(args.uart) != 2:
+-        parser.error("--home-port requires mainboard and toolhead UARTs")
++    if (args.home_port is not None or args.reset_mcus) and len(args.uart) != 2:
++        parser.error("Homing and recovery require mainboard and toolhead UARTs")
+ 
+     logging.basicConfig(level=logging.INFO,
+                         format='%(asctime)s %(levelname)s %(message)s')
+@@ -413,22 +465,17 @@ def main():
+         signal.signal(signal.SIGTERM, lambda *_: loop.register_async_callback(
+             lambda _: fault("Bridge service stopped")))
+         try:
+-            ready = []
+-            for path, port in args.uart:
+-                serial = BridgeSerial(loop, mcu_name=path)
+-                serials.append(serial)
+-                if args.test_pipe:
+-                    serial.connect_pipe(path)
+-                else:
+-                    serial.connect_uart(path, 230400)
+-                ready.append((serial, int(port)))
++            ready = connect_mcus(loop, args.uart, args.test_pipe, serials)
++            if args.reset_mcus:
++                ready = reset_mcus(loop, args.uart, args.test_pipe, serials)
+             for serial, port in ready:
+                 links.append(UARTLink(loop, serial, args.bind, port,
+                                       args.host, fault))
+             if args.home_port is not None:
+                 homing = HomingServer(loop, links, args.bind, args.home_port,
+                                       args.host, fault)
+-        except (OSError, ValueError, serialhdl.error) as exc:
++        except (OSError, ValueError, serialhdl.error, msgproto.error,
++                ad5m_local_homing.HomingError) as exc:
+             fault(str(exc))
+ 
+     loop.register_callback(start)

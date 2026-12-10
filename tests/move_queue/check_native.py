@@ -260,7 +260,21 @@ def check_bridge(src, firmware, work):
             assert "Klippy disconnected" in bridge_log.read_text()
         check_shutdown(main)
         check_shutdown(eboard)
+        recovered = work / "recovered"
+        recovered.mkdir()
+        recovery_log = recovered / "bridge.log"
+        with running(command + ["--reset-mcus"], recovery_log) as bridge:
+            deadline = time.monotonic() + 10
+            while recovery_log.read_text().count("Listening on") != 2:
+                assert bridge.poll() is None and time.monotonic() < deadline, (
+                    recovery_log.read_text())
+                time.sleep(.02)
+            assert "Both MCU resets confirmed" in recovery_log.read_text()
+            check_host(src, f"ad5m://127.0.0.1:{main_port_num}", recovered,
+                       eboard=f"ad5m://127.0.0.1:{eboard_port_num}")
+            assert bridge.wait(timeout=5) == 1, recovery_log.read_text()
     print("TCP bridge forwarded mainboard motion and stopped both MCUs on disconnect")
+    print("Both MCUs reset and accepted motion after a bridge restart")
 
 
 def main():
