@@ -1,0 +1,25 @@
+From 077960ac9b1c1b7ff428943b1e34e3599d365a64 Mon Sep 17 00:00:00 2001
+From: Codex <codex@localhost>
+Date: Thu, 10 Dec 2026 08:24:29 -0800
+Subject: [PATCH] Report the MCU shutdown reason from local homing
+
+---
+ klippy/ad5m_bridge.py | 5 ++++-
+ 1 file changed, 4 insertions(+), 1 deletion(-)
+
+diff --git a/klippy/ad5m_bridge.py b/klippy/ad5m_bridge.py
+index 20ecd686..dca34929 100644
+--- a/klippy/ad5m_bridge.py
++++ b/klippy/ad5m_bridge.py
+@@ -185,7 +185,10 @@ class UARTLink:
+             if fmt and fmt.name in LOCAL_RESPONSES:
+                 return
+             if fmt and fmt.name in ('shutdown', 'is_shutdown', 'starting'):
+-                self.fault("An MCU stopped responding during local homing")
++                params = self.serial.get_msgparser().parse(packet)
++                detail = params.get('static_string_id', fmt.name)
++                self.fault("%s during local homing: %s" %
++                           (self.serial.mcu_name, detail))
+                 return
+         payload = packet[msgproto.MESSAGE_HEADER_SIZE:-msgproto.MESSAGE_TRAILER_SIZE]
+         if self.pending is None:

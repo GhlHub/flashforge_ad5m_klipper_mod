@@ -145,6 +145,11 @@ second approach on the bridge. It then resumes Klippy, homes Y, and jogs
 both axes. A stuck-switch test checks that a failed home leaves the axis
 unhomed and shuts down the links.
 
+The default test uses reduced speeds for the native MCU's Linux scheduler.
+Use `--production-speed` to exercise the 5M's 25 and 2.5 mm/s profile. A
+Linux simulator without real-time scheduling can trip the stepper timing
+limit at those rates.
+
 The same homing test has also passed with the cross-built bridge and
 Buildroot's ARM Python and libraries under Cortex-A7 QEMU user emulation.
 Physical UART timing and homing repeatability still need measurement on

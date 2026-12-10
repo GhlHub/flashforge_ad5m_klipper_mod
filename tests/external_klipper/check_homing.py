@@ -1,4 +1,5 @@
 """Run G28 over TCP while driving simulated endstops independently of Klippy."""
+import argparse
 from contextlib import ExitStack
 import json
 import mmap
@@ -61,7 +62,10 @@ def add_ports(count):
         return [reserved.getsockname()[1] for reserved in sockets]
 
 
-def make_config(path, main_port, head_port, home_port):
+def make_config(path, main_port, head_port, home_port, production_speed):
+    # Linux MCU step timers share an ordinary Ubuntu scheduler. A slower
+    # default keeps the functional check reliable without real-time priority.
+    speed, second_speed = (25, 2.5) if production_speed else (5, 1)
     path.write_text(f"""[mcu]
 serial: ad5m://127.0.0.1:{main_port}
 move_queue_report_batch: 8
@@ -89,10 +93,10 @@ position_endstop: 110
 position_min: -110
 position_max: 110.1
 homing_positive_dir: true
-homing_speed: 25
+homing_speed: {speed}
 homing_retract_dist: 5
-homing_retract_speed: 25
-second_homing_speed: 2.5
+homing_retract_speed: {speed}
+second_homing_speed: {second_speed}
 
 [stepper_y]
 step_pin: gpio2
@@ -105,10 +109,10 @@ position_endstop: 110
 position_min: -110
 position_max: 110.1
 homing_positive_dir: true
-homing_speed: 25
+homing_speed: {speed}
 homing_retract_dist: 5
-homing_retract_speed: 25
-second_homing_speed: 2.5
+homing_retract_speed: {speed}
+second_homing_speed: {second_speed}
 
 [stepper_z]
 step_pin: gpio4
@@ -149,7 +153,12 @@ def home_axis(api, klippy, gpio, logfile, axis, pin, pause_host=False):
 
 
 def main():
-    klipper = Path(sys.argv[1]).resolve()
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("klipper_source", type=Path)
+    parser.add_argument("--production-speed", action="store_true",
+                        help="Use the 5M's 25 and 2.5 mm/s homing speeds")
+    args = parser.parse_args()
+    klipper = args.klipper_source.resolve()
     firmware = str(klipper / "out-linux/klipper.elf")
     work = Path(tempfile.mkdtemp(prefix="local-homing-", dir=klipper.parent))
     print("Local homing test logs:", work, flush=True)
@@ -160,7 +169,7 @@ def main():
     bridge_log = work / "bridge.log"
     config = work / "printer.cfg"
     api_path = work / "klippy.sock"
-    make_config(config, main_port, head_port, home_port)
+    make_config(config, main_port, head_port, home_port, args.production_speed)
 
     with ExitStack() as stack:
         stack.enter_context(running([firmware, "-I", str(main_tty)],
