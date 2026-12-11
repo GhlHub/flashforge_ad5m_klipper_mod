@@ -4,7 +4,7 @@ This branch pins Klipper 0.14 at upstream commit
 `716ec7c2d468b5eb402028cba7104afe3033db10` (`v0.14.0-11`).
 The patch series under `patches/` carries forward the 5M mainboard and
 toolhead support, the Flashforge load cell and TVOC drivers, and move-slot
-release reporting. It adds an Allwinner bridge for both MCU UARTs and moves
+release reporting with credit-based flow control. It adds an Allwinner bridge for both MCU UARTs and moves
 the entire X/Y homing sequence into that bridge. The legacy USB installer
 build remains in the root of the repository.
 
@@ -47,7 +47,16 @@ CROSS_CC=/path/to/sdk/bin/arm-buildroot-linux-gnueabihf-gcc \
 
 The Ubuntu configuration retains the base machine settings, load cell,
 start/end and filament macros, and enables 16-slot reports on the
-mainboard. It uses Ubuntu for G-code and persistent variables. The printer's
+mainboard. The Allwinner enforces independent credits on both physical UARTs.
+Ubuntu retains its normal motion timing and sends commands to the bridge.
+The same credit balance covers forwarded and bridge-generated commands for
+each MCU, including local X/Y homing. The bridge charges before transmit,
+counts commands in transit, and refills from the firmware's cumulative
+release reports. An independent UART command queue polls for partial batches
+while a command is blocked. The bridge's existing acknowledgment timeout
+still stops the links when a forwarded frame cannot complete in time.
+
+It uses Ubuntu for G-code and persistent variables. The printer's
 local audio calls are silent in this configuration. Screen brightness, mod
 removal, and embedded OS shutdown belong to the printer's system.
 
@@ -222,9 +231,12 @@ make -C "$workspace/klipper" OUT=out-linux/ KCONFIG_CONFIG="$workspace/linux.con
     "$workspace/klipper"
 ```
 
-The queue-load test enqueues timed GPIO commands over the paced bridge to
-fill 1,008 of 1,024 simulator slots. It waits for a 16-slot release report
-before refilling those slots and checks that all 1,024 commands drain.
+The queue-load test submits 1,040 timed GPIO commands over the paced
+bridge. The Allwinner holds the excess when 1,024 slots are occupied and
+resumes forwarding as real slots are freed. The test checks that all 1,040
+commands drain without an overflow. Tests with the credit scheduler have run
+in simulation. The physical test described above used the earlier
+reporting-only build.
 
 The same homing test has also passed with the cross-built bridge and
 Buildroot's ARM Python and libraries under Cortex-A7 QEMU user emulation.

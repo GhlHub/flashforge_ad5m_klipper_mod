@@ -15,6 +15,12 @@ from check_native import running, wait_for_path
 BATCH = 16
 
 
+def poll_queue(eventtime, link, deadline):
+    if eventtime < deadline:
+        link.send("get_move_queue")
+    return eventtime + .15
+
+
 def check_queue(klipper, endpoint):
     sys.path.insert(0, str(klipper / "klippy"))
     import reactor
@@ -71,24 +77,33 @@ def check_queue(klipper, endpoint):
                 link.send(f"queue_digital_out oid=0 clock={when} on_ticks=1")
 
             for index in range(BATCH):
-                queue_output(4. + index * .01)
-            for index in range(capacity - 2 * BATCH):
-                queue_output(5.2 + index * .004)
-            link.send("get_move_queue")
-            full = wait_report(lambda r: r["used"] == capacity - BATCH, start + 3.8)
-            assert full["freed"] == 0 and full["peak"] == capacity - BATCH, full
-            pushed = wait_report(lambda r: r["freed"] >= BATCH, start + 5.)
-            assert pushed["freed"] == BATCH, pushed
-            assert pushed["used"] == capacity - 2 * BATCH, pushed
+                queue_output(1.8 + index * .003)
+            for index in range(capacity - BATCH):
+                queue_output(3. + index * .002)
             for index in range(BATCH):
-                queue_output(10. + index * .01)
-
-            drained = wait_report(lambda r: r["freed"] >= capacity, start + 12.)
-            assert drained["used"] == 0 and drained["freed"] == capacity, drained
-            assert drained["peak"] == capacity - BATCH, drained
-            assert not faults, list(faults)
-            print(f"Peak {drained['peak']}/{capacity}. Refilled {BATCH} after the release report; "
-                  f"all {drained['freed']} slots drained.", flush=True)
+                queue_output(5.3 + index * .005)
+            # Submit the extra commands immediately. The Allwinner must hold
+            # the excess across the real credit-controlled UART send path.
+            link.send("get_move_queue")
+            full = wait_report(lambda r: r["used"] == capacity, start + 3.5)
+            assert full["freed"] == 0 and full["peak"] == capacity, full
+            refilled = wait_report(
+                lambda r: r["used"] == capacity and r["freed"] == BATCH,
+                start + 3.5)
+            assert refilled["peak"] == capacity, refilled
+            link.send("get_move_queue")
+            drain_deadline = start + 7.
+            poll = loop.register_timer(lambda now: poll_queue(now, link, drain_deadline),
+                                       loop.monotonic())
+            try:
+                drained = wait_report(
+                    lambda r: r["freed"] == capacity + BATCH and not r["used"],
+                    drain_deadline)
+            finally:
+                loop.unregister_timer(poll)
+            assert drained["peak"] == capacity and not faults, (drained, list(faults))
+            print(f"Bridge held {BATCH} extra commands at {capacity}/{capacity} slots. "
+                  f"All {drained['freed']} commands drained without overflow.", flush=True)
         except BaseException as exc:
             errors.append(exc)
         finally:

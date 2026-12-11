@@ -1,0 +1,460 @@
+From 83cf963c4754f2f4fcedac4bf1d618ba1ea90744 Mon Sep 17 00:00:00 2001
+From: Codex <codex@localhost>
+Date: Thu, 10 Dec 2026 16:29:01 -0800
+Subject: [PATCH] Gate physical MCU transmissions on reported move credits
+
+---
+ klippy/ad5m_bridge.py        |  15 +++--
+ klippy/chelper/__init__.py   |   8 ++-
+ klippy/chelper/serialqueue.c | 121 ++++++++++++++++++++++++++++++-----
+ klippy/chelper/serialqueue.h |   9 ++-
+ klippy/chelper/steppersync.c |   3 +-
+ klippy/serialhdl.py          |  83 ++++++++++++++++++++++--
+ src/basecmd.c                |   5 ++
+ 7 files changed, 218 insertions(+), 26 deletions(-)
+
+diff --git a/klippy/ad5m_bridge.py b/klippy/ad5m_bridge.py
+index be97ca7..0f91d65 100644
+--- a/klippy/ad5m_bridge.py
++++ b/klippy/ad5m_bridge.py
+@@ -129,10 +129,17 @@ class UARTLink:
+                         return
+                     self.pending = payload
+                     self.last_send = eventtime
+-                    self.serial.ffi_lib.serialqueue_send(
+-                        self.serial.get_serialqueue(),
+-                        self.serial.get_default_command_queue(),
+-                        payload, len(payload), 0, 0, BRIDGE_NOTIFY)
++                    try:
++                        if self.serial.move_credit_queue is None:
++                            self.serial.send_payload(
++                                payload, 0, 0,
++                                self.serial.get_default_command_queue(), BRIDGE_NOTIFY)
++                        else:
++                            self.serial.forward_payload(payload, BRIDGE_NOTIFY)
++                    except (IndexError, KeyError, msgproto.error,
++                            serialhdl.error) as exc:
++                        self.fault("Invalid forwarded MCU command: %s" % exc)
++                        return
+                     continue
+                 if payload == self.pending:
+                     continue
+diff --git a/klippy/chelper/__init__.py b/klippy/chelper/__init__.py
+index 9aa4202..4c967cd 100644
+--- a/klippy/chelper/__init__.py
++++ b/klippy/chelper/__init__.py
+@@ -188,7 +188,13 @@ defs_serialqueue = """
+     void serialqueue_free_commandqueue(struct command_queue *cq);
+     void serialqueue_send(struct serialqueue *sq, struct command_queue *cq
+         , uint8_t *msg, int len, uint64_t min_clock, uint64_t req_clock
+-        , uint64_t notify_id);
++        , uint64_t notify_id, uint8_t move_slots);
++    void serialqueue_enable_move_credits(struct serialqueue *sq);
++    int serialqueue_move_credit_poll(struct serialqueue *sq);
++    int serialqueue_move_credit_report(struct serialqueue *sq, uint32_t epoch
++                                        , uint32_t freed, unsigned int used
++                                        , unsigned int capacity);
++    void serialqueue_stop_move_credits(struct serialqueue *sq);
+     void serialqueue_pull(struct serialqueue *sq
+         , struct pull_queue_message *pqm);
+     void serialqueue_set_wire_frequency(struct serialqueue *sq
+diff --git a/klippy/chelper/serialqueue.c b/klippy/chelper/serialqueue.c
+index c232172..9a148a3 100644
+--- a/klippy/chelper/serialqueue.c
++++ b/klippy/chelper/serialqueue.c
+@@ -86,6 +86,11 @@ struct serialqueue {
+     // Fastreader support
+     pthread_mutex_t fast_reader_dispatch_lock;
+     struct list_head fast_readers;
++    // Move queue credits are spent on first transmit, including in-flight
++    // commands. Transport retransmissions reuse already charged blocks.
++    int move_credit_enabled, move_credit_stopped, move_credit_waiting;
++    unsigned int move_capacity, move_credits;
++    uint32_t move_epoch, move_freed;
+     // Debugging
+     struct list_head old_sent;
+     // Stats
+@@ -482,6 +487,9 @@ build_and_send_command(struct serialqueue *sq, uint8_t *buf, int pending
+         list_for_each_entry(q, &sq->ready_queues, ready.node) {
+             struct queue_message *m = list_first_entry(
+                 &q->ready.msg_queue, struct queue_message, node);
++            if (sq->move_credit_enabled
++                && m->uses_move_queue > sq->move_credits)
++                continue;
+             if (m->req_clock < min_clock) {
+                 min_clock = m->req_clock;
+                 cq = q;
+@@ -489,8 +497,10 @@ build_and_send_command(struct serialqueue *sq, uint8_t *buf, int pending
+             }
+         }
+         // Append message to outgoing command
+-        if (len + qm->len > MESSAGE_MAX - MESSAGE_TRAILER_SIZE)
++        if (!qm || len + qm->len > MESSAGE_MAX - MESSAGE_TRAILER_SIZE)
+             break;
++        if (sq->move_credit_enabled)
++            sq->move_credits -= qm->uses_move_queue;
+         list_del(&qm->node);
+         if (list_empty(&cq->ready.msg_queue))
+             list_del(&cq->ready.node);
+@@ -613,26 +623,19 @@ check_send_command(struct serialqueue *sq, int pending, double eventtime)
+             return eventtime + 0.250;
+     }
+ 
+-    // Check if a block is fully ready to send
+-    if (sq->ready_bytes >= MESSAGE_PAYLOAD_MAX)
+-        return PR_NOW;
+-    if (! sq->ce.est_freq) {
+-        // Clock unknown during initial startup - recheck on each add
+-        if (sq->ready_bytes)
+-            return PR_NOW;
+-        int mustwake = update_need_kick_clock(sq, 1);
+-        if (mustwake)
+-            return eventtime;
+-        return PR_NEVER;
+-    }
+-
+     // Check if it is still needed to send messages from the ready_queues
+     uint64_t min_ready_clock = MAX_CLOCK;
++    sq->move_credit_waiting = 0;
+     struct command_queue *cq;
+     list_for_each_entry(cq, &sq->ready_queues, ready.node) {
+         // Update min_ready_clock
+         struct queue_message *qm = list_first_entry(
+             &cq->ready.msg_queue, struct queue_message, node);
++        if (sq->move_credit_enabled
++            && qm->uses_move_queue > sq->move_credits) {
++            sq->move_credit_waiting = 1;
++            continue;
++        }
+         uint64_t req_clock = qm->req_clock;
+         double bgtime = pending ? idletime : sq->idle_time;
+         double bgoffset = MIN_REQTIME_DELTA + MIN_BACKGROUND_DELTA;
+@@ -641,6 +644,17 @@ check_send_command(struct serialqueue *sq, int pending, double eventtime)
+         if (req_clock < min_ready_clock)
+             min_ready_clock = req_clock;
+     }
++    // Queues with a blocked head cannot contribute to a packet.
++    if (min_ready_clock != MAX_CLOCK && sq->ready_bytes >= MESSAGE_PAYLOAD_MAX)
++        return PR_NOW;
++    if (! sq->ce.est_freq) {
++        if (min_ready_clock != MAX_CLOCK)
++            return PR_NOW;
++        int mustwake = update_need_kick_clock(sq, 1);
++        if (mustwake)
++            return eventtime;
++        return PR_NEVER;
++    }
+     uint64_t reqclock_delta = MIN_REQTIME_DELTA * sq->ce.est_freq;
+     if (min_ready_clock <= ack_clock + reqclock_delta)
+         return PR_NOW;
+@@ -937,15 +951,92 @@ serialqueue_send_one(struct serialqueue *sq, struct command_queue *cq
+ void __visible
+ serialqueue_send(struct serialqueue *sq, struct command_queue *cq, uint8_t *msg
+                  , int len, uint64_t min_clock, uint64_t req_clock
+-                 , uint64_t notify_id)
++                 , uint64_t notify_id, uint8_t move_slots)
+ {
+     struct queue_message *qm = message_fill(msg, len);
++    qm->uses_move_queue = move_slots;
+     qm->min_clock = min_clock;
+     qm->req_clock = req_clock;
+     qm->notify_id = notify_id;
+     serialqueue_send_one(sq, cq, qm);
+ }
+ 
++// Enable once per physical MCU session, before sending configuration.
++void __visible
++serialqueue_enable_move_credits(struct serialqueue *sq)
++{
++    pthread_mutex_lock(&sq->lock);
++    sq->move_credit_enabled = 1;
++    pthread_mutex_unlock(&sq->lock);
++}
++
++int
++serialqueue_has_move_credits(struct serialqueue *sq)
++{
++    // Steppersync attaches after the serial session sets this flag.
++    return sq && sq->move_credit_enabled;
++}
++
++int __visible
++serialqueue_move_credit_poll(struct serialqueue *sq)
++{
++    pthread_mutex_lock(&sq->lock);
++    int poll = !sq->move_credit_stopped && sq->move_credit_waiting;
++    pthread_mutex_unlock(&sq->lock);
++    return poll;
++}
++
++void __visible
++serialqueue_stop_move_credits(struct serialqueue *sq)
++{
++    pthread_mutex_lock(&sq->lock);
++    sq->move_credit_stopped = 1;
++    sq->move_credits = 0;
++    pthread_mutex_unlock(&sq->lock);
++}
++
++int __visible
++serialqueue_move_credit_report(struct serialqueue *sq, uint32_t epoch
++                               , uint32_t freed, unsigned int used
++                               , unsigned int capacity)
++{
++    pthread_mutex_lock(&sq->lock);
++    unsigned int previous = sq->move_credits;
++    int wake, invalid = 0;
++    if (sq->move_credit_stopped)
++        goto done;
++    if (!sq->move_capacity) {
++        if (!capacity)
++            goto done;
++        if (used > capacity)
++            goto invalid;
++        // No charged command has left this session yet.
++        sq->move_capacity = capacity;
++        sq->move_epoch = epoch;
++        sq->move_credits = capacity - used;
++    } else {
++        uint32_t released = freed - sq->move_freed;
++        unsigned int outstanding = sq->move_capacity - sq->move_credits;
++        if (epoch != sq->move_epoch || capacity != sq->move_capacity
++            || released > outstanding || used > outstanding - released)
++            goto invalid;
++        sq->move_credits += released;
++    }
++    sq->move_freed = freed;
++    goto done;
++invalid:
++    // Never rebase a live session or grant credits for an impossible report.
++    invalid = 1;
++    sq->move_credit_stopped = 1;
++    sq->move_credits = 0;
++done:
++    wake = sq->move_credits > previous;
++    pthread_mutex_unlock(&sq->lock);
++    if (wake)
++        kick_bg_thread(sq);
++    return invalid;
++}
++
+ // Return a message read from the serial port (or wait for one if none
+ // available)
+ void __visible
+diff --git a/klippy/chelper/serialqueue.h b/klippy/chelper/serialqueue.h
+index 5d7747d..4fd5aef 100644
+--- a/klippy/chelper/serialqueue.h
++++ b/klippy/chelper/serialqueue.h
+@@ -41,7 +41,14 @@ void serialqueue_send_one(struct serialqueue *sq, struct command_queue *cq
+                           , struct queue_message *qm);
+ void serialqueue_send(struct serialqueue *sq, struct command_queue *cq
+                       , uint8_t *msg, int len, uint64_t min_clock
+-                      , uint64_t req_clock, uint64_t notify_id);
++                      , uint64_t req_clock, uint64_t notify_id, uint8_t move_slots);
++void serialqueue_enable_move_credits(struct serialqueue *sq);
++int serialqueue_has_move_credits(struct serialqueue *sq);
++int serialqueue_move_credit_poll(struct serialqueue *sq);
++int serialqueue_move_credit_report(struct serialqueue *sq, uint32_t epoch
++                                    , uint32_t freed, unsigned int used
++                                    , unsigned int capacity);
++void serialqueue_stop_move_credits(struct serialqueue *sq);
+ void serialqueue_pull(struct serialqueue *sq, struct pull_queue_message *pqm);
+ void serialqueue_set_wire_frequency(struct serialqueue *sq, double frequency);
+ void serialqueue_set_receive_window(struct serialqueue *sq, int receive_window);
+diff --git a/klippy/chelper/steppersync.c b/klippy/chelper/steppersync.c
+index fe17963..7df3f2b 100644
+--- a/klippy/chelper/steppersync.c
++++ b/klippy/chelper/steppersync.c
+@@ -319,6 +319,7 @@ steppersync_flush(struct steppersync *ss, uint64_t move_clock)
+     // Order commands by the reqclock of each pending command
+     struct list_head msgs;
+     list_init(&msgs);
++    int credit_pacing = serialqueue_has_move_credits(ss->sq);
+     for (;;) {
+         // Find message with lowest reqclock
+         uint64_t req_clock = MAX_CLOCK;
+@@ -347,7 +348,7 @@ steppersync_flush(struct steppersync *ss, uint64_t move_clock)
+             ss->heap_insertions++;
+         }
+         // Reset the min_clock to its normal meaning (minimum transmit time)
+-        qm->min_clock = next_avail;
++        qm->min_clock = credit_pacing ? 0 : next_avail;
+ 
+         // Batch this command
+         list_del(&qm->node);
+diff --git a/klippy/serialhdl.py b/klippy/serialhdl.py
+index 2fc2259..1aadb0f 100644
+--- a/klippy/serialhdl.py
++++ b/klippy/serialhdl.py
+@@ -9,6 +9,13 @@ import serial
+ 
+ import msgproto, chelper, util
+ 
++# Each of these firmware commands allocates one shared move slot.
++MOVE_SLOT_COMMANDS = frozenset((
++    'queue_step', 'queue_digital_out', 'queue_pwm_out', 'queue_pca9685_out',
++))
++MOVE_CREDIT_BATCH = 16
++MOVE_CREDIT_POLL_INTERVAL = .050
++
+ class error(Exception):
+     pass
+ 
+@@ -27,6 +34,7 @@ class SerialReader:
+         # C interface
+         self.ffi_main, self.ffi_lib = chelper.get_ffi()
+         self.serialqueue = None
++        self.move_credit_queue = self.move_credit_timer = None
+         self.default_cmd_queue = self.alloc_command_queue()
+         self.stats_buf = self.ffi_main.new('char[4096]')
+         # Threading
+@@ -63,6 +71,8 @@ class SerialReader:
+             params = self.msgparser.parse(response.msg[0:count])
+             params['#sent_time'] = response.sent_time
+             params['#receive_time'] = response.receive_time
++            if self.move_credit_queue is not None:
++                self._update_move_credits(params)
+             hdl = (params['#name'], params.get('oid'))
+             try:
+                 with self.lock:
+@@ -127,7 +137,70 @@ class SerialReader:
+         if receive_window is not None:
+             self.ffi_lib.serialqueue_set_receive_window(
+                 self.serialqueue, receive_window)
++        if (serial_fd_type == b'u'
++            and msgparser.get_constant_int('MOVE_QUEUE_CREDITS', 0)):
++            self._start_move_credits()
+         return True
++    def _start_move_credits(self):
++        self.move_credit_queue = self.alloc_command_queue()
++        self.move_credit_query = self.msgparser.create_command('get_move_queue')
++        self.move_credit_stop = self.msgparser.create_command('emergency_stop')
++        self.ffi_lib.serialqueue_enable_move_credits(self.serialqueue)
++        self.send('set_move_queue_reports batch=%d' % MOVE_CREDIT_BATCH)
++        self.move_credit_timer = self.reactor.register_timer(
++            self._poll_move_credits, self.reactor.NOW)
++    def _poll_move_credits(self, eventtime):
++        if self.ffi_lib.serialqueue_move_credit_poll(self.serialqueue):
++            self.raw_send(self.move_credit_query, 0, 0, self.move_credit_queue)
++        return eventtime + MOVE_CREDIT_POLL_INTERVAL
++    def _update_move_credits(self, params):
++        name = params['#name']
++        if name in ('shutdown', 'is_shutdown', 'starting'):
++            self.ffi_lib.serialqueue_stop_move_credits(self.serialqueue)
++        elif name == 'move_queue_status':
++            invalid = self.ffi_lib.serialqueue_move_credit_report(
++                self.serialqueue, params['epoch'], params['freed'],
++                params['used'], params['capacity'])
++            if invalid:
++                logging.error("%sInvalid move credit report: %s",
++                              self.warn_prefix, params)
++                self.raw_send(self.move_credit_stop, 0, 0, self.move_credit_queue)
++    def _parse_payload(self, data):
++        pos = 0
++        parser = self.msgparser
++        while pos < len(data):
++            start = pos
++            msgid, _ = parser.msgid_parser.parse(data, pos)
++            fmt = parser.messages_by_id[msgid]
++            _, pos = fmt.parse(data, pos)
++            if pos > len(data):
++                self._error("Invalid move credit command payload")
++            yield start, pos, fmt.name
++    def send_payload(self, cmd, minclock, reqclock, cmd_queue, notify_id=0):
++        move_slots = 0
++        if self.move_credit_queue is not None:
++            for start, end, name in self._parse_payload(cmd):
++                if start == 0 and end == len(cmd) and name == 'emergency_stop':
++                    # Emergency stop must bypass a credit-blocked queue.
++                    cmd_queue = self.move_credit_queue
++                if name in MOVE_SLOT_COMMANDS:
++                    move_slots += 1
++        self.ffi_lib.serialqueue_send(self.serialqueue, cmd_queue, cmd,
++                                      len(cmd), minclock, reqclock, notify_id,
++                                      move_slots)
++    def forward_payload(self, data, notify_id):
++        # Credit-bearing commands may follow finalize_config in the same
++        # Ethernet frame. Send the config prefix immediately and acknowledge
++        # the frame only after the MCU has accepted its final command.
++        commands = list(self._parse_payload(data))
++        for start, end, name in commands:
++            slots = int(name in MOVE_SLOT_COMMANDS)
++            cq = self.default_cmd_queue
++            if name == 'emergency_stop' and len(commands) == 1:
++                cq = self.move_credit_queue
++            self.ffi_lib.serialqueue_send(
++                self.serialqueue, cq, data[start:end], end - start, 0, 0,
++                notify_id if end == len(data) else 0, slots)
+     def connect_canbus(self, canbus_uuid, canbus_nodeid, canbus_iface="can0"):
+         import can # XXX
+         txid = canbus_nodeid * 2 + 256
+@@ -276,11 +349,15 @@ class SerialReader:
+         for pn in pending_notifications.values():
+             pn.complete(None)
+     def disconnect(self):
++        if self.move_credit_timer is not None:
++            self.reactor.unregister_timer(self.move_credit_timer)
++            self.move_credit_timer = None
+         if self.serialqueue is not None:
+             self.ffi_lib.serialqueue_exit(self.serialqueue)
+             if self.background_thread is not None:
+                 self.background_thread.join()
+             self.background_thread = self.serialqueue = None
++        self.move_credit_queue = None
+         if self.serial_dev is not None:
+             self.serial_dev.close()
+             self.serial_dev = None
+@@ -311,8 +388,7 @@ class SerialReader:
+                 self.handlers[name, oid] = callback
+     # Command sending
+     def raw_send(self, cmd, minclock, reqclock, cmd_queue):
+-        self.ffi_lib.serialqueue_send(self.serialqueue, cmd_queue,
+-                                      cmd, len(cmd), minclock, reqclock, 0)
++        self.send_payload(cmd, minclock, reqclock, cmd_queue)
+     def raw_send_wait_ack(self, cmd, minclock, reqclock, cmd_queue):
+         if not self.can_wait_acks:
+             self._error("No communication with MCU")
+@@ -320,8 +396,7 @@ class SerialReader:
+         nid = self.last_notify_id
+         completion = self.reactor.completion()
+         self.pending_notifications[nid] = completion
+-        self.ffi_lib.serialqueue_send(self.serialqueue, cmd_queue,
+-                                      cmd, len(cmd), minclock, reqclock, nid)
++        self.send_payload(cmd, minclock, reqclock, cmd_queue, nid)
+         params = completion.wait()
+         if params is None:
+             self._error("No communication with MCU")
+diff --git a/src/basecmd.c b/src/basecmd.c
+index b1b269d..22c364b 100644
+--- a/src/basecmd.c
++++ b/src/basecmd.c
+@@ -68,6 +68,7 @@ static uint8_t move_report_batch;
+ static struct task_wake move_report_wake;
+ 
+ DECL_CONSTANT("MOVE_QUEUE_REPORTS", 1);
++DECL_CONSTANT("MOVE_QUEUE_CREDITS", 1);
+ 
+ // Is the config and move queue finalized?
+ static int
+@@ -233,7 +234,9 @@ move_finalize(void)
+     struct move_queue_head dummy;
+     move_queue_setup(&dummy, sizeof(*move_free_list));
+     move_list = alloc_chunks(move_item_size, 1024, &move_count);
++    uint8_t batch = move_report_batch;
+     move_reset();
++    move_report_batch = batch;
+ }
+ 
+ 
+@@ -313,6 +316,8 @@ command_finalize_config(uint32_t *args)
+ {
+     move_finalize();
+     config_crc = args[0];
++    if (move_report_batch)
++        send_move_queue_status();
+ }
+ DECL_COMMAND(command_finalize_config, "finalize_config crc=%u");
+ 
+-- 
+2.43.0
+
