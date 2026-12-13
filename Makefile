@@ -134,3 +134,8 @@ help:
 	@echo "  - Package names include plugin information for easy identification"
 	@echo "  - Build directories: variant-<name>[-<plugin1>-<plugin2>...]"
 	@echo "  - Package names: Adventurer5M-KlipperMod-<version>-<variant>[-<plugin1>-<plugin2>...].tgz"
+
+.PHONY: external-klipper-image
+MOONRAKER_PORT ?= 7125
+external-klipper-image:
+	python3 external-klipper/build-image.py "$(STANDALONE_INSTALLER)" "$(SPLIT_DIR)" "$(PRINTER_IP)" "$(HOST_IP)" --port "$(MOONRAKER_PORT)"

@@ -15,6 +15,7 @@ endef
 define MAINSAIL_INSTALL_TARGET_CMDS
 	mkdir -p $(TARGET_DIR)/opt/mainsail
 	cp -a $(@D)/* $(TARGET_DIR)/opt/mainsail/
+	python3 $(BR2_EXTERNAL_AD5M_PATH)/package/mainsail/patch-config-cache.py $(TARGET_DIR)/opt/mainsail
 endef
 
 $(eval $(generic-package))

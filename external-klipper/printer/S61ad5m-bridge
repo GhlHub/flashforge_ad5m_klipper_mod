@@ -1,0 +1,60 @@
+#!/bin/sh
+set -eu
+dir=/opt/ad5m-external
+pidfile=/run/ad5m-bridge.pid
+bridge_running() {
+    [ -s "$pidfile" ] || return 1
+    pid=$(cat "$pidfile")
+    case "$pid" in ''|*[!0-9]*) return 1 ;; esac
+    [ -r "/proc/$pid/cmdline" ] && tr '\000' '\n' < "/proc/$pid/cmdline" |
+        grep -Fxq -e "$0" -e "$dir/bench.sh" -e "$dir/klippy/ad5m_bridge.py"
+}
+case "$1" in
+    start|recover)
+        [ -f /run/ad5m-external ] || exit 0
+        action=$1
+        exec 8>/run/ad5m-bridge-service.lock
+        flock -x 8
+        if bridge_running; then
+            [ "$action" = recover ] || exit 0
+            # A fault can leave the old process holding either UART. Allow its
+            # shutdown handler to stop both links before opening them again.
+            kill "$pid"
+            for _ in $(seq 1 8); do
+                bridge_running || break
+                sleep 1
+            done
+            if bridge_running; then echo "The previous MCU bridge is still stopping." >&2; exit 1; fi
+        fi
+        if [ "$action" = recover ]; then set -- --reset-mcus; else set --; fi
+        start-stop-daemon -S -b -m -p "$pidfile" -x "$0" -- run "$@" 8>&-
+        if [ "$action" = recover ]; then
+            . "$dir/network"
+            for _ in $(seq 1 30); do
+                if netstat -lnt | awk -v addr="$PRINTER_IP:7122" '$4==addr && $6=="LISTEN" {up=1} END {exit !up}'; then
+                    exit 0
+                fi
+                sleep 1
+            done
+            echo "The MCU bridge did not become ready. Check ad5m-bridge.log." >&2
+            exit 1
+        fi
+        ;;
+    run)
+        shift
+        . "$dir/network"
+        # DHCP may finish after the chroot services start.
+        while ! ip -4 addr show | awk -v ip="$PRINTER_IP" '$1=="inet" {split($2,a,"/"); if(a[1]==ip) seen=1} END {exit !seen}'; do
+            sleep 2
+        done
+        mkdir -p /root/printer_data/logs
+        exec "$dir/bench.sh" run "$PRINTER_IP" "$HOST_IP" "$@" >> /root/printer_data/logs/ad5m-bridge.log 2>&1
+        ;;
+    stop)
+        exec 8>/run/ad5m-bridge-service.lock
+        flock -x 8
+        if bridge_running; then kill "$pid"; fi
+        rm -f "$pidfile"
+        ;;
+    *) echo "Usage: $0 {start|stop|recover}" >&2; exit 2 ;;
+esac

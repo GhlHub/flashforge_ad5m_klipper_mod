@@ -18,10 +18,15 @@ runloop() {
     # stop klipper screen when run loop is stopped
     trap 'kill 0' EXIT INT TERM
 
+    set --
+    if [ -f /run/ad5m-external ]; then
+        set -- -c /opt/ad5m-external/KlipperScreen.conf
+    fi
+
     while true;
     do
         xzcat /usr/share/klipper_mod/fb/klipperscreen_starting.img.xz > /dev/fb0
-        "$PYTHON" "$KLIPPERSCREEN" &
+        "$PYTHON" "$KLIPPERSCREEN" "$@" &
         screen_pid=$!
         if ! wait "$screen_pid"; then
             echo "Klipperscreen exited with an error, please check the logs"

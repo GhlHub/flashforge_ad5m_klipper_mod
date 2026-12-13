@@ -6,6 +6,15 @@
 UPDATE_SCRIPT="/usr/libexec/mcu_update.sh"
 
 start() {
+    if [ -f /run/ad5m-external ]; then
+        export AD5M_KLIPPER_DIR=/opt/ad5m-external
+        exec 9>/run/ad5m-bridge.lock
+        if ! flock -n 9; then
+            echo "The external bridge owns the MCU ports." >&2
+            touch /run/init_break
+            exit 1
+        fi
+    fi
     if ! $UPDATE_SCRIPT check_update
     then
 

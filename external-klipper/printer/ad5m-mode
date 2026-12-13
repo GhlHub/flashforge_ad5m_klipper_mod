@@ -1,0 +1,17 @@
+#!/bin/sh
+# Select next boot's firmware and service set together.
+set -eu
+case "${1:-status}" in
+    external|standalone)
+        tmp=$(mktemp /etc/ad5m-mode.XXXXXX)
+        printf '%s\n' "$1" > "$tmp"
+        mv -f "$tmp" /etc/ad5m-mode
+        sync
+        echo "$1 mode selected for the next boot."
+        ;;
+    status)
+        if [ -f /run/ad5m-external ]; then echo "Running: external"; else echo "Running: standalone"; fi
+        printf 'Next boot: '; cat /etc/ad5m-mode
+        ;;
+    *) echo "Usage: ad5m-mode [external|standalone|status]" >&2; exit 2 ;;
+esac

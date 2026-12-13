@@ -8,6 +8,50 @@ release reporting with credit-based flow control. It adds an Allwinner bridge fo
 the entire X/Y homing sequence into that bridge. The legacy USB installer
 build remains in the root of the repository.
 
+## Integrated image
+
+The 5M keeps its touchscreen, USB automounter, web frontend and MCU bridge. In external mode the Linux PC runs Klippy and Moonraker and stores the active G-code library. Standalone mode boots the printer’s local Klippy, Moonraker, touchscreen configuration and matching MCU pair. Selecting a mode takes effect on the next printer boot.
+
+### Install the PC services
+
+Run the following on the wired Linux PC with Python 3, venv, Git, a C compiler and systemd user services. The last argument points to this printer’s backed-up standalone configuration directory. The installer keeps the instance under `~/.local/share/ad5m/5m` on the PC and enables its services and login lingering. Keep the configured addresses stable through DHCP reservations or static addressing.
+
+```sh
+external-klipper/install-host.sh 5m 10.0.1.238 10.0.1.3 7125 /path/to/5m/config
+systemctl --user status ad5m-moonraker@5m ad5m-klipper@5m
+```
+
+Moonraker can serve uploads while Klippy waits for the bridge. Use this printer’s Moonraker endpoint `http://10.0.1.3:7125` in OrcaSlicer. The PC and 5M are trusted clients. For OrcaSlicer on another workstation, use the Moonraker API key for this instance. Another printer gets its own instance name, printer address, PC API port, setup directory, and image built for those addresses. For example, the second instance can use the same PC address on port 7126.
+
+### Build and install the printer image
+
+The image builder verifies the standalone KlipperScreen installer from `957de91` and the two MCUs and ARM bridge from `36e7fd9` against their pinned SHA-256 digests. Run from the repository root.
+
+```sh
+make external-klipper-image \
+    STANDALONE_INSTALLER=/path/to/Adventurer5M-KlipperMod-v00.06-beta-ghlhub.1-credit1-957de91-klipperscreen.tgz \
+    SPLIT_DIR=build_output/external-klipper/36e7fd9 \
+    PRINTER_IP=10.0.1.238 HOST_IP=10.0.1.3 MOONRAKER_PORT=7125
+(cd build_output/packages && sha256sum -c Adventurer5M-External-Klipper.tgz.sha256)
+```
+
+Copy `build_output/packages/Adventurer5M-External-Klipper.tgz` to the root of the FAT32 installer stick. Boot the idle 5M with the stick, wait for installation success, remove it and restart. On the first external boot the printer flashes both MCUs and starts the bridge. KlipperScreen and the Mainsail page at `http://10.0.1.238:4000` connect to the PC instance. In Fluidd, select that instance in its printer connections. Verify Ready and both MCU versions before motion. [USB installation procedure](../docs/INSTALL.md).
+
+The installer copies the previous standalone configuration during staging. It keeps the old chroot at `chroot.previous` or, when that already exists, at a new `rollback.*/chroot` path recorded in the install log. To return to standalone, finish the job, run `ad5m-mode standalone` inside the printer chroot, and reboot the printer. The boot updater selects the standalone firmware. Use `ad5m-mode external` to select the PC again. `ad5m-mode status` shows both the active and the next-boot selection.
+
+A bridge fault stops both MCU links. After correcting the cause and clearing the bed and nozzle, open **Menu → Recover printer → Reset controllers** on the touchscreen error screen. The panel checks that this 5M is in a fault state, brings up the local bridge with both MCUs reset, and asks the PC to restart Klipper. Wait for **Ready**. The axes are unhomed, and an interrupted print requires a fresh start.
+
+### Import from the touchscreen
+
+With a FAT32 data stick in the printer, tap **Import from USB**, scroll through the filenames, and tap the desired `.gcode` file. Tap a folder to open it. **Refresh** and **Print imported file** stay at the bottom while the list scrolls. The panel streams the file in 64 KiB chunks and sends a SHA-256 checksum that Moonraker verifies. Each import gets its own directory under the PC’s `gcodes/USB/` so repeated filenames can coexist. Once the screen reports **Imported**, the stick can be removed. Tap **Print imported file** and confirm to start the PC copy when the printer is ready. The copy also appears in the regular print browser.
+
+The regression test opens the packaged KlipperScreen in an 800×480 virtual X display, starts a loopback Moonraker, Klippy and two Linux test MCUs, and drives the GTK buttons. It checks missing media, interrupted transfers, byte identity, duplicates, cancel, and a completed print after source removal. Use the extracted rootfs, a host instance prepared above and the Linux test MCU from the homing tests. The test Python needs GTK 3, PyGObject and the packaged KlipperScreen Python dependencies.
+
+```sh
+xvfb-run -a -s '-screen 0 800x480x24' python3 tests/external_klipper/check_usb_screen.py \
+    /path/to/extracted/rootfs "$HOME/.local/share/ad5m/5m" /path/to/out-linux/klipper.elf
+```
+
 ## Build Klippy and the MCU images
 
 On Ubuntu, use Git, GNU Make, a native C compiler, Python 3 with virtual
@@ -28,7 +72,7 @@ Set `CROSS_PREFIX` if the Arm tools are outside `PATH`. The build produces
 The toolhead application starts at `0x08010000`, after the factory bootloader.
 The mod's flasher uses the mainboard's `klipper.bin` and the toolhead's
 `klipper.hex`. Cold homing and a short jog have passed on a physical 5M.
-Sustained printing performance is still unverified.
+The credit-enabled split build completed the 89-layer PETG job in 42 min 26 s. [Physical print result](../build_output/external-klipper/36e7fd9/print.YouBing.7H2iD0/result.json).
 
 ## Prepare the two Linux systems
 

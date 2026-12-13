@@ -1,0 +1,14 @@
+[Unit]
+Description=External Klipper for %i
+
+[Service]
+Type=simple
+WorkingDirectory=%h/.local/share/ad5m/%i
+ExecStartPre=/usr/bin/python3 %h/.local/share/ad5m/%i/wait-for-bridge.py
+TimeoutStartSec=infinity
+ExecStart="%h/.local/share/ad5m/%i/venv/bin/python" klipper/klippy/klippy.py %h/.local/share/ad5m/%i/printer_data/config/printer.cfg -I %h/.local/share/ad5m/%i/printer_data/comms/klippy.tty -a %h/.local/share/ad5m/%i/printer_data/comms/klippy.sock -l %h/.local/share/ad5m/%i/printer_data/logs/klippy.log
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=default.target

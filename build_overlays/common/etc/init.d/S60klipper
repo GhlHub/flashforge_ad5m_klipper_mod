@@ -12,6 +12,7 @@ PID_FILE=/run/klipper.pid
 KLIPPER_NICENESS=-5
 
 start() {
+    [ ! -f /run/ad5m-external ] || return 0
     mkdir -p $(dirname $KLIPPER_LOG) # make sure the log directory exists
     export HOME=/root
     start-stop-daemon -S -b -m -p $PID_FILE -N $KLIPPER_NICENESS --exec $PYTHON -- $KLIPPER $KLIPPER_CONF -l $KLIPPER_LOG -a $KLIPPER_UDS

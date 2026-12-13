@@ -1,0 +1,11 @@
+#!/bin/sh
+set -eu
+[ "$1" = start ] || exit 0
+trap 'if [ "$?" -ne 0 ]; then touch /run/init_break; fi' EXIT
+mode=$(cat /etc/ad5m-mode)
+case "$mode" in
+    external) touch /run/ad5m-external ;;
+    standalone) rm -f /run/ad5m-external ;;
+    *) echo "Unknown AD5M mode: $mode" >&2; exit 1 ;;
+esac
+cp "/opt/ad5m-external/mainsail-$mode.json" /run/ad5m-mainsail.json

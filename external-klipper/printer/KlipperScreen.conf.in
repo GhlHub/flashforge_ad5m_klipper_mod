@@ -1,0 +1,24 @@
+[include /root/printer_data/config/KlipperScreen.conf]
+
+[main]
+default_printer: FlashForge Adventurer 5M
+
+[printer FlashForge Adventurer 5M]
+moonraker_host: @HOST_IP@
+moonraker_port: @PORT@
+moonraker_ssl: False
+
+[menu __main usb_import]
+name: Import from USB
+icon: sd
+panel: usb_import
+
+[menu __splashscreen usb_import]
+name: Import from USB
+icon: sd
+panel: usb_import
+
+[menu __splashscreen ad5m_recover]
+name: Recover printer
+icon: refresh
+panel: ad5m_recover

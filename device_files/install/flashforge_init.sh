@@ -91,10 +91,6 @@ do_setup()
 
     # Stage the rootfs and initialize it while the old system is still in place.
     mkdir -p "$MOD_DIR"
-    if [ -e "$PREVIOUS_DIR" ]; then
-        echo "An earlier installation left a rollback copy at $PREVIOUS_DIR."
-        return 1
-    fi
     STAGING_DIR=$(mktemp -d "$MOD_DIR/install.XXXXXX")
     staging_root="$STAGING_DIR/root"
     mkdir "$staging_root"
@@ -102,6 +98,16 @@ do_setup()
     test -x "$staging_root/etc/init/S00klipper_mod"
     test -s "$staging_root/opt/klipper/firmware/mainboard.bin"
     test -s "$staging_root/opt/klipper/firmware/eboard.hex"
+    if [ -e "$PREVIOUS_DIR" ]; then
+        # External upgrades keep older recovery copies and save this installation separately.
+        if [ ! -f "$staging_root/etc/ad5m-mode" ] || [ ! -d "$CHROOT_DIR" ]; then
+            echo "An earlier installation left a rollback copy at $PREVIOUS_DIR."
+            return 1
+        fi
+        backup_dir=$(mktemp -d "$MOD_DIR/rollback.XXXXXX")
+        PREVIOUS_DIR="$backup_dir/chroot"
+        echo "Saving current installation to $PREVIOUS_DIR"
+    fi
     "$staging_root/etc/init/S00klipper_mod" setup "$staging_root"
     cp "$staging_root/etc/init/S00klipper_mod" "$NEW_INIT_FILE"
     sync

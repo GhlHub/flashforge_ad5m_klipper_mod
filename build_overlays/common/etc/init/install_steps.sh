@@ -55,6 +55,12 @@ mkdir -p /root/printer_data/gcodes
 setup_static_data /root/printer_data/gcodes
 
 ##############################
+# Preserve this printer's calibrated standalone profile on external-image upgrades.
+previous_config=/mnt/data/.klipper_mod/chroot/root/printer_data/config
+if [ -f /etc/ad5m-mode ] && [ -d "$previous_config" ]; then
+    cp -a "$previous_config/." /root/printer_data/config/
+fi
+
 # user provided overlay
 ##############################
 

@@ -1,0 +1,12 @@
+[Unit]
+Description=Moonraker for external Klipper printer %i
+
+[Service]
+NoNewPrivileges=true
+WorkingDirectory=%h/.local/share/ad5m/%i
+ExecStart="%h/.local/share/ad5m/%i/moonraker-env/bin/python" -m moonraker -d %h/.local/share/ad5m/%i/printer_data
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=default.target
